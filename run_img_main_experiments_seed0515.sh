@@ -254,6 +254,8 @@ run_experiment() {
         --char_dim "$char_dim" \
         --model_name "$model_name" \
         --model_dir "$MODEL_BASE_REL" \
+        --w_cdl 0.0 \
+        --cdl_type uniform \
         2>&1 | tee "$LOG_FILE"; then
 
         status="SUCCESS"
