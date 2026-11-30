@@ -36,8 +36,6 @@ SAVE_DIR="${SAVE_DIR:-datasets}"
 # Gaussian-DCL settings (edit these values before running)
 # ============================================================
 CDL_TYPE="gaussian"
-W_CDL="2.0"
-GAUSSIAN_SIGMA="0.3"
 
 # Keep the label "0515" for folder names, but pass integer 515 to Python.
 SEED_LABEL="${SEED:-0515}"
@@ -73,18 +71,23 @@ if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
     exit 2
 fi
 
-if ! "$PYTHON_BIN" - "$GAUSSIAN_SIGMA" "$W_CDL" <<'PY'
+if ! "$PYTHON_BIN" - <<'PY'
 import math
-import sys
-sigma = float(sys.argv[1])
-weight = float(sys.argv[2])
-if not math.isfinite(sigma) or sigma <= 0:
-    raise SystemExit("GAUSSIAN_SIGMA must be finite and greater than 0.")
-if not math.isfinite(weight) or weight < 0:
-    raise SystemExit("W_CDL must be finite and greater than or equal to 0.")
+pairs = {
+    "charades_i3d": (2.0, 0.3),
+    "charades_iv2": (1.0, 0.1),
+    "activitynet_i3d": (1.0, 0.2),
+    "charades_clip_sf": (1.5, 0.1),
+}
+for name, (weight, sigma) in pairs.items():
+    if not math.isfinite(weight) or weight < 0:
+        raise SystemExit(f"{name}: invalid w_cdl={weight}")
+    if not math.isfinite(sigma) or sigma <= 0:
+        raise SystemExit(f"{name}: invalid gaussian_sigma={sigma}")
+    print(f"[CDL CONFIG] {name}: w_cdl={weight}, gaussian_sigma={sigma}")
 PY
 then
-    echo "[ERROR] Invalid Gaussian-DCL hyperparameter; no experiment was started." >&2
+    echo "[ERROR] Invalid feature-specific Gaussian-CDL hyperparameters; no experiment was started." >&2
     exit 2
 fi
 
@@ -200,8 +203,7 @@ echo "Epochs       : $EPOCHS"
 echo "Batch size   : $BATCH_SIZE"
 echo "Learning rate: $INIT_LR"
 echo "CDL type     : $CDL_TYPE"
-echo "CDL weight   : $W_CDL"
-echo "Gaussian sigma: $GAUSSIAN_SIGMA"
+echo "CDL hyperparameters: feature-specific (see each experiment log)"
 echo "Random seed  : $SEED_LABEL (integer passed to Python: $SEED_VALUE)"
 echo "Save dir     : $SAVE_DIR"
 echo "Output root  : $OUTPUT_ROOT"
@@ -219,6 +221,8 @@ run_experiment() {
     local char_dim="$5"
     local visual_len="$6"
     local audio_len="$7"
+    local w_cdl="$8"
+    local gaussian_sigma="$9"
 
     local exp_rel="$OUTPUT_REL/$experiment"
     local exp_dir="$ROOT_DIR/$exp_rel"
@@ -239,6 +243,9 @@ run_experiment() {
     echo "Visual feature : $visual_features"
     echo "Model name     : $model_name"
     echo "Seed           : $SEED_VALUE"
+    echo "CDL type       : $CDL_TYPE"
+    echo "w_cdl          : $w_cdl"
+    echo "Gaussian sigma : $gaussian_sigma"
     echo "Experiment dir : $exp_dir"
     echo "Log            : $log_file"
     echo "------------------------------------------------------------"
@@ -256,9 +263,9 @@ run_experiment() {
         --model_name "$model_name" \
         --model_dir "$model_base_rel" \
         --save_dir "$SAVE_DIR" \
-        --w_cdl "$W_CDL" \
+        --w_cdl "$w_cdl" \
         --cdl_type "$CDL_TYPE" \
-        --gaussian_sigma "$GAUSSIAN_SIGMA" \
+        --gaussian_sigma "$gaussian_sigma" \
         2>&1 | tee "$log_file"; then
         status="SUCCESS"
         echo "[$(date '+%F %T')] FINISH $experiment"
@@ -277,25 +284,25 @@ run_experiment() {
 
     printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
         "$experiment" "$task" "$visual_features" "$SEED_VALUE" "$model_name" \
-        "$CDL_TYPE" "$W_CDL" "$GAUSSIAN_SIGMA" "$status" \
+        "$CDL_TYPE" "$w_cdl" "$gaussian_sigma" "$status" \
         "$log_file" "$model_dir_rel" "$tb_dir_rel" >> "$MANIFEST"
 }
 
 # 1) Charades-STA + I3D + PANNs: v_128, a_256.
 run_experiment \
-    "charades_i3d" "charades" "i3d" "IMGCS${SEED_LABEL}" "50" "128" "256"
+    "charades_i3d" "charades" "i3d" "IMGCS${SEED_LABEL}" "50" "128" "256" "2.0" "0.3"
 
 # 2) ActivityNet + I3D + VGGish: v_128, a_71.
 run_experiment \
-    "activitynet_i3d" "activitynet" "i3d" "IMGAN${SEED_LABEL}" "100" "128" "71"
+    "activitynet_i3d" "activitynet" "i3d" "IMGAN${SEED_LABEL}" "100" "128" "71" "1.0" "0.2"
 
 # 3) Charades-STA + CLIP + SlowFast + PANNs: v_128, a_256.
 run_experiment \
-    "charades_clip_sf" "charades" "clip+sf" "IMGCS${SEED_LABEL}" "50" "128" "256"
+    "charades_clip_sf" "charades" "clip+sf" "IMGCS${SEED_LABEL}" "50" "128" "256" "1.5" "0.1"
 
 # 4) Charades-STA + InternVideo2 + PANNs: v_64, a_128.
 run_experiment \
-    "charades_iv2" "charades" "iv2" "IMGCS${SEED_LABEL}" "50" "64" "128"
+    "charades_iv2" "charades" "iv2" "IMGCS${SEED_LABEL}" "50" "64" "128" "1.0" "0.1"
 
 SUMMARY="$OUTPUT_ROOT/summary_best_checkpoint.csv"
 AGGREGATE="$OUTPUT_ROOT/summary_mean_std.csv"
