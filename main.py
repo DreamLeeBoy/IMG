@@ -24,10 +24,10 @@ faulthandler.enable()
 parser = argparse.ArgumentParser()
 
 parser.add_argument('--lamb', type=float, default=1, help='the lambda in loss function')
-parser.add_argument('--w_cdl', type=float, default=0.0,
-                    help='weight of Complementary Dissimilarity Loss (0 disables CDL)')
-parser.add_argument('--cdl_type', choices=('uniform', 'gaussian'), default='uniform',
-                    help='CDL target construction: uniform (default) or gaussian')
+parser.add_argument('--w_cdl', type=float, default=None,
+                    help='weight of Complementary Dissimilarity Loss; if omitted, use feature-specific defaults')
+parser.add_argument('--cdl_type', choices=('uniform', 'gaussian'), default='gaussian',
+                    help='CDL target construction: gaussian (default) or uniform')
 parser.add_argument('--gaussian_sigma', type=float, default=None,
                     help='fixed global Gaussian bandwidth; required when gaussian CDL is enabled')
 parser.add_argument('--test_path', type=str, default=None, help='the path of the trained model when testing')
@@ -78,6 +78,30 @@ parser.add_argument('--kl_lamb', type=float, default=10, help='KD lamb')
 parser.add_argument('--slot_layers', type=int, default=3, help='slotAtt layers')
 parser.add_argument('--max_n', type=int, default=2, help='saliency num')
 configs = parser.parse_args()
+
+# Feature-specific Gaussian-CDL defaults for the four validated experiment setups.
+# Explicit CLI arguments always take precedence over these defaults.
+GAUSSIAN_CDL_DEFAULTS = {
+    ('charades', 'i3d'): (2.0, 0.3),
+    ('charades', 'iv2'): (1.0, 0.1),
+    ('activitynet', 'i3d'): (1.0, 0.2),
+    ('charades', 'clip+sf'): (1.5, 0.1),
+}
+default_w_cdl, default_gaussian_sigma = GAUSSIAN_CDL_DEFAULTS.get(
+    (configs.task, configs.visual_features), (0.0, None)
+)
+if configs.w_cdl is None:
+    configs.w_cdl = default_w_cdl
+if configs.gaussian_sigma is None:
+    configs.gaussian_sigma = default_gaussian_sigma
+
+print(
+    '[CDL CONFIG] type={}, w_cdl={}, gaussian_sigma={}'.format(
+        configs.cdl_type, configs.w_cdl, configs.gaussian_sigma
+    ),
+    flush=True,
+)
+
 if configs.w_cdl < 0.0:
     parser.error('--w_cdl must be non-negative')
 if configs.cdl_type == 'gaussian' and configs.w_cdl > 0.0:
