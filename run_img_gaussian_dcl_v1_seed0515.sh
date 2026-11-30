@@ -11,12 +11,12 @@
 #
 # Run:
 #   conda activate IMG
-#   bash run_img_main_experiments_seed0515.sh
+#   bash run_img_gaussian_dcl_v1_seed0515.sh
 #
 # Optional overrides:
-#   GPU_IDX=1 bash run_img_main_experiments_seed0515.sh
-#   EPOCHS=1 BATCH_SIZE=2 bash run_img_main_experiments_seed0515.sh
-#   SEED=0515 bash run_img_main_experiments_seed0515.sh
+#   GPU_IDX=1 bash run_img_gaussian_dcl_v1_seed0515.sh
+#   EPOCHS=1 BATCH_SIZE=2 bash run_img_gaussian_dcl_v1_seed0515.sh
+#   SEED=0515 bash run_img_gaussian_dcl_v1_seed0515.sh
 
 # Deliberately do NOT enable `set -e`: failed experiments must not
 # prevent the remaining experiments from being attempted.
@@ -33,7 +33,7 @@ INIT_LR="${INIT_LR:-0.0005}"
 SAVE_DIR="${SAVE_DIR:-datasets}"
 
 # ============================================================
-# Gaussian-DCL settings (edit these values before running)
+# Gaussian-DCL type; per-feature weights and sigmas are specified per run below.
 # ============================================================
 CDL_TYPE="gaussian"
 
