@@ -1,0 +1,2 @@
+conda activate IMG
+bash iv2exp.sh
