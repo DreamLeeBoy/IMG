@@ -76,8 +76,8 @@ parser.add_argument('--ia_lamb', type=int, default=5, help='Important-Aware lamb
 parser.add_argument('--sa_lamb', type=float, default=0.5, help='saliency lamb')
 parser.add_argument('--kl_lamb', type=float, default=10, help='KD lamb')
 parser.add_argument('--slot_layers', type=int, default=3, help='slotAtt layers')
-parser.add_argument('--slot_arch', choices=('baseline', 'e1'), default='baseline',
-                    help='event-slot architecture: baseline or E1 (shared bidirectional temporal GRU + asymmetric modality attention)')
+parser.add_argument('--slot_arch', choices=('baseline', 'e1_t', 'e1'), default='baseline',
+                    help='event-slot architecture: baseline, E1-T (temporal only), or E1 (temporal + asymmetric modality attention)')
 parser.add_argument('--max_n', type=int, default=2, help='saliency num')
 configs = parser.parse_args()
 print('[SLOT CONFIG] slot_arch={}'.format(configs.slot_arch), flush=True)

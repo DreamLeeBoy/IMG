@@ -66,6 +66,27 @@ class TestE1SlotMixer(unittest.TestCase):
         self.assertTrue(torch.isfinite(output).all())
         self.assertTrue(torch.allclose(output[1, 5:], torch.zeros_like(output[1, 5:])))
 
+    def test_e1_t_temporal_only_ablation(self):
+        module = EventAudioFusionE1(
+            dim=16,
+            num_heads=4,
+            event_num=3,
+            slot_layers=2,
+            drop_rate=0.0,
+            use_asymmetric=False,
+        )
+        module.eval()
+        video = torch.randn(2, 7, 16)
+        audio = torch.randn(2, 7, 16)
+        audio_importance = torch.sigmoid(torch.randn(2, 7, 1))
+        mask = torch.tensor(
+            [[1, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 0, 0]],
+            dtype=torch.float32,
+        )
+        output = module(video, audio, audio_importance, mask)
+        self.assertEqual(tuple(output.shape), (2, 7, 16))
+        self.assertTrue(torch.isfinite(output).all())
+
 
 if __name__ == "__main__":
     unittest.main()

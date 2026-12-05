@@ -69,8 +69,16 @@ class IMGNet(nn.Module):
         self.PPmodule= ParameterPredictor(dim=configs.dim)
 
         self.local_audio_fusion = LocalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
-        if getattr(configs, "slot_arch", "baseline") == "e1":
-            self.event_audio_fusion = EventAudioFusionE1(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
+        slot_arch = getattr(configs, "slot_arch", "baseline")
+        if slot_arch in ("e1", "e1_t"):
+            self.event_audio_fusion = EventAudioFusionE1(
+                dim=configs.dim,
+                num_heads=configs.num_heads,
+                event_num=configs.event_num,
+                slot_layers=configs.slot_layers,
+                drop_rate=configs.drop_rate,
+                use_asymmetric=(slot_arch == "e1"),
+            )
         else:
             self.event_audio_fusion = EventAudioFusion(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
         self.global_audio_fusion = GlobalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
@@ -242,8 +250,16 @@ class IMGNet4VLM(nn.Module):
         self.PPmodule= ParameterPredictor(dim=configs.dim)
 
         self.local_audio_fusion = LocalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
-        if getattr(configs, "slot_arch", "baseline") == "e1":
-            self.event_audio_fusion = EventAudioFusionE1(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
+        slot_arch = getattr(configs, "slot_arch", "baseline")
+        if slot_arch in ("e1", "e1_t"):
+            self.event_audio_fusion = EventAudioFusionE1(
+                dim=configs.dim,
+                num_heads=configs.num_heads,
+                event_num=configs.event_num,
+                slot_layers=configs.slot_layers,
+                drop_rate=configs.drop_rate,
+                use_asymmetric=(slot_arch == "e1"),
+            )
         else:
             self.event_audio_fusion = EventAudioFusion(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
         self.global_audio_fusion = GlobalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)

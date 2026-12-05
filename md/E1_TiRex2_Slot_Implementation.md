@@ -115,7 +115,13 @@ Padding 位置在输出处再次清零。
 python main.py --task charades --mode train --gpu_idx 0 --slot_arch baseline
 ~~~
 
-启用 E1：
+仅启用双向时序混合（E1-T）：
+
+~~~bash
+python main.py --task charades --mode train --gpu_idx 0 --slot_arch e1_t
+~~~
+
+启用完整 E1（双向时序混合 + 非对称槽交互）：
 
 ~~~bash
 python main.py --task charades --mode train --gpu_idx 0 --slot_arch e1
@@ -138,7 +144,7 @@ python main.py --task charades --mode train --gpu_idx 0 \
 ## 6. 兼容性与实验约束
 
 1. slot_arch 默认值为 baseline，不改变原有实验结构。
-2. E1 只在 --slot_arch e1 时实例化新模块。
+2. --slot_arch e1_t 启用双向时序混合但关闭非对称槽交互；--slot_arch e1 启用完整 E1。
 3. E1 新增了时序 GRU、方向融合层和槽注意力参数，不能直接用 baseline checkpoint 进行 strict=True 加载；E1 应从头训练。
 4. Gaussian-CDL 的损失定义、权重、带宽和 Start/End 接入位置均未改动。
 5. 推理接口没有改动；训练和测试必须使用同一 slot_arch。

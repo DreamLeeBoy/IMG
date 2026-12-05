@@ -1193,18 +1193,23 @@ class EventAudioFusionE1(nn.Module):
     slots can absorb audio context before being broadcast back to each frame.
     """
 
-    def __init__(self, dim, num_heads, event_num, slot_layers, drop_rate=0.0):
+    def __init__(self, dim, num_heads, event_num, slot_layers, drop_rate=0.0, use_asymmetric=True):
         super(EventAudioFusionE1, self).__init__()
         self.event_num = event_num
+        self.use_asymmetric = use_asymmetric
         self.temporal_mixer_v = SharedBiGRUTimeMixer(dim, drop_rate=drop_rate)
         self.temporal_mixer_a = SharedBiGRUTimeMixer(dim, drop_rate=drop_rate)
 
         self.slot_attentiona = SlotAttention(slot_layers, event_num, dim)
         self.slot_attentionv = SlotAttention(slot_layers, event_num, dim)
-        self.asymmetric_slot_mixer = AsymmetricGroupSlotMixer(
-            dim=dim,
-            num_heads=num_heads,
-            drop_rate=drop_rate,
+        self.asymmetric_slot_mixer = (
+            AsymmetricGroupSlotMixer(
+                dim=dim,
+                num_heads=num_heads,
+                drop_rate=drop_rate,
+            )
+            if self.use_asymmetric
+            else None
         )
 
         self.cross_transformer_a = CrossMultiHeadAttentionBlock(
@@ -1224,9 +1229,10 @@ class EventAudioFusionE1(nn.Module):
         slots_a = self.slot_attentiona(a_time, va_mask)
         slots_v = self.slot_attentionv(v_time, va_mask)
 
-        # Stage 3: asymmetric grouped slot mixing.
-        # Video slots (target) read video + audio; audio slots read audio only.
-        slots_v, slots_a = self.asymmetric_slot_mixer(slots_v, slots_a)
+        # Stage 3: optional asymmetric grouped slot mixing.
+        # E1-T omits this step; full E1 enables the one-way audio-to-video path.
+        if self.asymmetric_slot_mixer is not None:
+            slots_v, slots_a = self.asymmetric_slot_mixer(slots_v, slots_a)
 
         slot_mask = torch.ones(
             v.shape[0],
