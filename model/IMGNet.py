@@ -3,7 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from model.layers import CrossMultiHeadAttentionBlock, DownSample,Embedding, ParameterPredictor,VisualProjection,CQAttention,MultiScaleFusion,ConvBlockEncoder,HighLightLayer, \
     ConditionedPredictor,PositionalEmbedding, WeightedPool,FeatureEncoder, LocalAudioFusion,EventAudioFusion,GlobalAudioFusion,Encoder, \
-            FusionLayerAV, SequentialQueryAttention, PositionalEncoding, VideoTextConcatenate,MultiHeadAttentionBlock
+            FusionLayerAV, SequentialQueryAttention, PositionalEncoding, VideoTextConcatenate,MultiHeadAttentionBlock,EventAudioFusionE1
 from transformers import AdamW, get_linear_schedule_with_warmup
 import random
 from IPython import embed
@@ -69,7 +69,10 @@ class IMGNet(nn.Module):
         self.PPmodule= ParameterPredictor(dim=configs.dim)
 
         self.local_audio_fusion = LocalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
-        self.event_audio_fusion = EventAudioFusion(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
+        if getattr(configs, "slot_arch", "baseline") == "e1":
+            self.event_audio_fusion = EventAudioFusionE1(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
+        else:
+            self.event_audio_fusion = EventAudioFusion(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
         self.global_audio_fusion = GlobalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
         self.saliency_proj_v=nn.Linear(configs.dim,1)
         self.saliency_proj_a=nn.Linear(configs.dim,1)
@@ -239,7 +242,10 @@ class IMGNet4VLM(nn.Module):
         self.PPmodule= ParameterPredictor(dim=configs.dim)
 
         self.local_audio_fusion = LocalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
-        self.event_audio_fusion = EventAudioFusion(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
+        if getattr(configs, "slot_arch", "baseline") == "e1":
+            self.event_audio_fusion = EventAudioFusionE1(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
+        else:
+            self.event_audio_fusion = EventAudioFusion(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
         self.global_audio_fusion = GlobalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
         self.saliency_proj_v=nn.Linear(configs.dim,1)
         self.saliency_proj_a=nn.Linear(configs.dim,1)

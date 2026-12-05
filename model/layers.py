@@ -1035,6 +1035,221 @@ class EventAudioFusion(nn.Module):
         
         return av
 
+
+class SharedBiGRUTimeMixer(nn.Module):
+    """Weight-tied bidirectional temporal mixer for one modality.
+
+    The same unidirectional GRU is run over the valid sequence in forward and
+    reverse order. This borrows TiRex-2's shared-weight bidirectional time-mixer
+    idea while keeping the implementation native to IMG/PyTorch (no xLSTM or
+    Triton dependency).
+    """
+
+    def __init__(self, dim, drop_rate=0.0):
+        super().__init__()
+        self.norm_time = nn.LayerNorm(dim, eps=1e-6)
+        self.shared_gru = nn.GRU(
+            input_size=dim,
+            hidden_size=dim,
+            num_layers=1,
+            batch_first=True,
+            bidirectional=False,
+        )
+        self.direction_fusion = nn.Linear(2 * dim, dim)
+        self.dropout = nn.Dropout(drop_rate)
+        self.norm_ffn = nn.LayerNorm(dim, eps=1e-6)
+        self.ffn = nn.Sequential(
+            nn.Linear(dim, 4 * dim),
+            nn.GELU(),
+            nn.Dropout(drop_rate),
+            nn.Linear(4 * dim, dim),
+        )
+
+    @staticmethod
+    def _reverse_valid_prefix(x, lengths):
+        """Reverse each valid prefix independently; keep padded suffixes zero."""
+        batch_size, seq_len, dim = x.shape
+        positions = torch.arange(seq_len, device=x.device).unsqueeze(0).expand(batch_size, -1)
+        lengths = lengths.to(device=x.device)
+        reverse_positions = (lengths.unsqueeze(1) - 1 - positions).clamp(min=0, max=seq_len - 1)
+        reversed_x = x.gather(1, reverse_positions.unsqueeze(-1).expand(-1, -1, dim))
+        valid = positions < lengths.unsqueeze(1)
+        return reversed_x * valid.unsqueeze(-1).to(dtype=x.dtype)
+
+    def _run_shared_gru(self, x, lengths):
+        packed = pack_padded_sequence(
+            x,
+            lengths.detach().cpu(),
+            batch_first=True,
+            enforce_sorted=False,
+        )
+        packed_output, _ = self.shared_gru(packed)
+        output, _ = pad_packed_sequence(
+            packed_output,
+            batch_first=True,
+            total_length=x.size(1),
+        )
+        return output
+
+    def forward(self, x, mask):
+        if x.dim() != 3 or mask.dim() != 2 or x.shape[:2] != mask.shape:
+            raise ValueError("x must be [B,T,D] and mask must be [B,T]")
+        mask_bool = mask.to(device=x.device, dtype=torch.bool)
+        lengths = mask_bool.sum(dim=1)
+        if torch.any(lengths <= 0):
+            raise ValueError("every sequence must contain at least one valid temporal position")
+
+        x_valid = x * mask_bool.unsqueeze(-1).to(dtype=x.dtype)
+        x_norm = self.norm_time(x_valid)
+
+        forward_output = self._run_shared_gru(x_norm, lengths)
+        reversed_input = self._reverse_valid_prefix(x_norm, lengths)
+        reverse_output = self._run_shared_gru(reversed_input, lengths)
+        backward_output = self._reverse_valid_prefix(reverse_output, lengths)
+
+        directional = self.direction_fusion(
+            torch.cat([forward_output, backward_output], dim=-1)
+        )
+        x = x_valid + self.dropout(directional)
+        x = x + self.dropout(self.ffn(self.norm_ffn(x)))
+        return x * mask_bool.unsqueeze(-1).to(dtype=x.dtype)
+
+
+class AsymmetricGroupSlotMixer(nn.Module):
+    """Mix video/audio event slots with a TiRex-2-style asymmetric mask.
+
+    Slot order is [video slots, audio slots]. Video queries may read both
+    modalities; audio queries may read audio keys only. Thus audio-to-video
+    information flow is allowed, while video-to-audio information flow is
+    blocked. The mask is applied at the slot/variates axis.
+    """
+
+    def __init__(self, dim, num_heads, drop_rate=0.0):
+        super().__init__()
+        if dim % num_heads != 0:
+            raise ValueError("dim must be divisible by num_heads")
+        self.dim = dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.norm_attn = nn.LayerNorm(dim, eps=1e-6)
+        self.qkv = nn.Linear(dim, 3 * dim, bias=True)
+        self.proj = nn.Linear(dim, dim)
+        self.attn_dropout = nn.Dropout(drop_rate)
+        self.proj_dropout = nn.Dropout(drop_rate)
+        self.norm_ffn = nn.LayerNorm(dim, eps=1e-6)
+        self.ffn = nn.Sequential(
+            nn.Linear(dim, 4 * dim),
+            nn.GELU(),
+            nn.Dropout(drop_rate),
+            nn.Linear(4 * dim, dim),
+        )
+        self.ffn_dropout = nn.Dropout(drop_rate)
+
+    def forward(self, video_slots, audio_slots):
+        if video_slots.dim() != 3 or audio_slots.dim() != 3:
+            raise ValueError("video_slots and audio_slots must both have shape [B,S,D]")
+        if video_slots.shape != audio_slots.shape:
+            raise ValueError("video_slots and audio_slots must have identical shapes")
+
+        batch_size, num_slots, dim = video_slots.shape
+        if dim != self.dim:
+            raise ValueError(f"expected slot dimension {self.dim}, got {dim}")
+        x = torch.cat([video_slots, audio_slots], dim=1)
+        total_slots = x.size(1)
+
+        qkv = self.qkv(self.norm_attn(x))
+        qkv = qkv.reshape(
+            batch_size, total_slots, 3, self.num_heads, self.head_dim
+        ).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+
+        # Boolean mask: True means that a query is allowed to read a key.
+        # Rows are queries, columns are keys. Block audio-query -> video-key.
+        allowed = torch.ones(
+            total_slots, total_slots, dtype=torch.bool, device=x.device
+        )
+        allowed[num_slots:, :num_slots] = False
+
+        scores = torch.matmul(q, k.transpose(-2, -1)) * (self.head_dim ** -0.5)
+        scores = scores.masked_fill(
+            ~allowed.unsqueeze(0).unsqueeze(0),
+            torch.finfo(scores.dtype).min,
+        )
+        attention = torch.softmax(scores, dim=-1)
+        attention = self.attn_dropout(attention)
+        mixed = torch.matmul(attention, v)
+        mixed = mixed.transpose(1, 2).contiguous().reshape(batch_size, total_slots, dim)
+
+        x = x + self.proj_dropout(self.proj(mixed))
+        x = x + self.ffn_dropout(self.ffn(self.norm_ffn(x)))
+        return x[:, :num_slots], x[:, num_slots:]
+
+
+class EventAudioFusionE1(nn.Module):
+    """E1: bidirectional temporal slot encoding + asymmetric modality mixing.
+
+    Video is treated as the localization-target stream and audio as an
+    auxiliary/covariate stream. The audio slots remain audio-only, while video
+    slots can absorb audio context before being broadcast back to each frame.
+    """
+
+    def __init__(self, dim, num_heads, event_num, slot_layers, drop_rate=0.0):
+        super(EventAudioFusionE1, self).__init__()
+        self.event_num = event_num
+        self.temporal_mixer_v = SharedBiGRUTimeMixer(dim, drop_rate=drop_rate)
+        self.temporal_mixer_a = SharedBiGRUTimeMixer(dim, drop_rate=drop_rate)
+
+        self.slot_attentiona = SlotAttention(slot_layers, event_num, dim)
+        self.slot_attentionv = SlotAttention(slot_layers, event_num, dim)
+        self.asymmetric_slot_mixer = AsymmetricGroupSlotMixer(
+            dim=dim,
+            num_heads=num_heads,
+            drop_rate=drop_rate,
+        )
+
+        self.cross_transformer_a = CrossMultiHeadAttentionBlock(
+            dim=dim, num_heads=num_heads, drop_rate=drop_rate
+        )
+        self.cross_transformer_v = CrossMultiHeadAttentionBlock(
+            dim=dim, num_heads=num_heads, drop_rate=drop_rate
+        )
+        self.fusion = ParameterFusion(dim=dim)
+
+    def forward(self, v, a, ap, va_mask):
+        # Stage 1: bidirectional temporal mixing, independently per modality.
+        v_time = self.temporal_mixer_v(v, va_mask)
+        a_time = self.temporal_mixer_a(a, va_mask)
+
+        # Stage 2: learn event slots from temporally contextualized features.
+        slots_a = self.slot_attentiona(a_time, va_mask)
+        slots_v = self.slot_attentionv(v_time, va_mask)
+
+        # Stage 3: asymmetric grouped slot mixing.
+        # Video slots (target) read video + audio; audio slots read audio only.
+        slots_v, slots_a = self.asymmetric_slot_mixer(slots_v, slots_a)
+
+        slot_mask = torch.ones(
+            v.shape[0],
+            self.event_num,
+            device=va_mask.device,
+            dtype=va_mask.dtype,
+        )
+        na, _ = self.cross_transformer_a(
+            a_time,
+            slots_a,
+            va_mask.unsqueeze(1),
+            slot_mask.unsqueeze(1),
+        )
+        nv, _ = self.cross_transformer_v(
+            v_time,
+            slots_v,
+            va_mask.unsqueeze(1),
+            slot_mask.unsqueeze(1),
+        )
+
+        fused = self.fusion(nv, na, ap, va_mask)
+        return fused * va_mask.unsqueeze(-1).to(dtype=fused.dtype)
+
 class Simple_GatedAttention(nn.Module):
     def __init__(self, embed_dim):
         super(Simple_GatedAttention, self).__init__()
