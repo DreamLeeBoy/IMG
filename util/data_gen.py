@@ -94,6 +94,7 @@ def attach_text_augmentations(train_data, data_dir, task, max_pos_len, emb_vocab
     rejection_reasons = {
         "empty": 0,
         "duplicate_or_original": 0,
+        "punctuation_only": 0,
         "too_long": 0,
         "new_oov": 0,
     }
@@ -140,6 +141,18 @@ def attach_text_augmentations(train_data, data_dir, task, max_pos_len, emb_vocab
                 continue
             if candidate_words == record["words"] or candidate_key in seen_candidates:
                 rejection_reasons["duplicate_or_original"] += 1
+                rejected_candidates += 1
+                continue
+            original_without_punctuation = [
+                token for token in record["words"]
+                if re.search(r"[A-Za-z0-9]", token)
+            ]
+            candidate_without_punctuation = [
+                token for token in candidate_words
+                if re.search(r"[A-Za-z0-9]", token)
+            ]
+            if candidate_without_punctuation == original_without_punctuation:
+                rejection_reasons["punctuation_only"] += 1
                 rejected_candidates += 1
                 continue
             if len(candidate_words) > max_pos_len:
@@ -527,6 +540,12 @@ def gen_or_load_dataset(configs,new_json,old_json):
                     or len(record["w_ids_candidates"]) != len(record["c_ids_candidates"])
                     or not record["w_ids_candidates"]
                     or len(record["w_ids_candidates"]) > 3
+                    or any(
+                        len(word_ids) != len(char_ids)
+                        for word_ids, char_ids in zip(
+                            record["w_ids_candidates"], record["c_ids_candidates"]
+                        )
+                    )
                     or record["w_ids_candidates"][0] != record["w_ids"]
                     or record["c_ids_candidates"][0] != record["c_ids"]
                 ):
