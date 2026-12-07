@@ -70,6 +70,11 @@ parser.add_argument(
     action='store_true',
     help='enable reviewed strict content-word-preserving syntactic augmentation'
 )
+parser.add_argument(
+    '--prepare_data_only',
+    action='store_true',
+    help='build/load the dataset cache and exit before model construction or training'
+)
 parser.add_argument('--constractive', type=bool, default=False, help='consloss')
 parser.add_argument('--cons_lamb', type=float, default=1, help='consloss')
 parser.add_argument('--event_num', type=int, default=3, help='event num')
@@ -203,6 +208,26 @@ else:
     dataset = gen_or_load_dataset(configs,new_json,old_json)
 configs.char_size = dataset['n_chars']
 configs.word_size = dataset['n_words']
+if configs.prepare_data_only:
+    print(
+        "[DATASET READY] train={}, val={}, test={}, words={}, chars={}".format(
+            dataset['n_train'], dataset['n_val'], dataset['n_test'],
+            dataset['n_words'], dataset['n_chars']
+        ),
+        flush=True,
+    )
+    if dataset.get('text_aug_enabled', False):
+        print(
+            "[TEXT AUG CACHE] version={}, two={}, one={}, zero={}, sha256={}".format(
+                dataset.get('text_aug_version'),
+                dataset.get('text_aug_samples_two'),
+                dataset.get('text_aug_samples_one'),
+                dataset.get('text_aug_samples_zero'),
+                dataset.get('text_aug_sha256')
+            ),
+            flush=True,
+        )
+    raise SystemExit(0)
 if configs.visual_features == "i3d":
     text_features=None
 train_loader = get_train_loader(dataset=dataset['train_set'], video_features=visual_features, audio_features=audio_features,text_features=text_features, configs=configs)
