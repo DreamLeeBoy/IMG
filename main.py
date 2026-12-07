@@ -89,8 +89,8 @@ if configs.text_aug:
         parser.error('--text_aug supports only --task charades or --task activitynet')
     if configs.visual_features != 'i3d':
         parser.error('--text_aug currently supports only --visual_features i3d')
-    if configs.seed is None:
-        parser.error('--text_aug requires an explicit fixed --seed for reproducibility')
+    if configs.mode.lower() == 'train' and configs.seed is None:
+        parser.error('--text_aug training requires an explicit fixed --seed for reproducibility')
     if configs.suffix is None:
         configs.suffix = 'strict_syntax_aug_v1'
 
