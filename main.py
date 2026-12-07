@@ -65,6 +65,11 @@ parser.add_argument("--period", type=int, default=100, help="training loss print
 parser.add_argument('--model_dir', type=str, default='ckpt', help='path to save trained model weights')
 parser.add_argument('--model_name', type=str, default='IMG', help='model name')
 parser.add_argument('--suffix', type=str, default=None, help='set to the last `_xxx` in ckpt repo to eval results')
+parser.add_argument(
+    '--text_aug',
+    action='store_true',
+    help='enable reviewed strict content-word-preserving syntactic augmentation'
+)
 parser.add_argument('--constractive', type=bool, default=False, help='consloss')
 parser.add_argument('--cons_lamb', type=float, default=1, help='consloss')
 parser.add_argument('--event_num', type=int, default=3, help='event num')
@@ -78,6 +83,16 @@ parser.add_argument('--kl_lamb', type=float, default=10, help='KD lamb')
 parser.add_argument('--slot_layers', type=int, default=3, help='slotAtt layers')
 parser.add_argument('--max_n', type=int, default=2, help='saliency num')
 configs = parser.parse_args()
+
+if configs.text_aug:
+    if configs.task not in ('charades', 'activitynet'):
+        parser.error('--text_aug supports only --task charades or --task activitynet')
+    if configs.visual_features != 'i3d':
+        parser.error('--text_aug currently supports only --visual_features i3d')
+    if configs.seed is None:
+        parser.error('--text_aug requires an explicit fixed --seed for reproducibility')
+    if configs.suffix is None:
+        configs.suffix = 'strict_syntax_aug_v1'
 
 # Feature-specific Gaussian-CDL defaults for the four validated experiment setups.
 # Explicit CLI arguments always take precedence over these defaults.
@@ -205,9 +220,9 @@ device = torch.device(cuda_str if torch.cuda.is_available() else 'cpu')
 # create model dir
 home_dir = os.path.join(configs.model_dir, '_'.join([configs.model_name, configs.task,configs.visual_features,
                                                      'v_'+str(configs.max_pos_len), 'a_'+str(configs.max_pos_len_a)]))
-tb_writer=SummaryWriter(log_dir="runs/"+home_dir)
 if configs.suffix is not None:
     home_dir = home_dir + '_' + configs.suffix
+tb_writer = SummaryWriter(log_dir=os.path.join("runs", home_dir))
 model_dir = os.path.join(home_dir, "model")
 
 
