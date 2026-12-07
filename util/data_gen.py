@@ -293,6 +293,16 @@ class ActivityNetProcessor:
         results = []
         for vid, data_item in tqdm(data.items(), total=len(data), desc='process activitynet {}'.format(scope)):
             duration = float(data_item['duration'])
+            if not (
+                len(data_item["timestamps"])
+                == len(data_item["sentences"])
+                == len(data_item["qid"])
+            ):
+                raise ValueError(
+                    "ActivityNet timestamps/sentences/qid length mismatch for video {}".format(
+                        vid
+                    )
+                )
             for timestamp, sentence,qid in zip(data_item["timestamps"], data_item["sentences"],data_item["qid"]):
                 start_time = max(0.0, float(timestamp[0]))
                 end_time = min(float(timestamp[1]), duration)
@@ -516,6 +526,9 @@ def gen_or_load_dataset(configs,new_json,old_json):
                     or "c_ids_candidates" not in record
                     or len(record["w_ids_candidates"]) != len(record["c_ids_candidates"])
                     or not record["w_ids_candidates"]
+                    or len(record["w_ids_candidates"]) > 3
+                    or record["w_ids_candidates"][0] != record["w_ids"]
+                    or record["c_ids_candidates"][0] != record["c_ids"]
                 ):
                     raise RuntimeError(
                         "The cached training records do not contain valid encoded "
