@@ -1,5 +1,8 @@
 import os
 import codecs
+import hashlib
+import json
+import re
 import numpy as np
 from tqdm import tqdm
 from collections import Counter
@@ -8,6 +11,185 @@ from util.data_util import load_json, load_lines, load_pickle, save_pickle, time
 import pickle
 # from transformers import DistilBertTokenizer
 PAD, UNK = "<PAD>", "<UNK>"
+
+
+TEXT_AUG_VERSION = "strict_syntax_aug_v1"
+
+
+def _tokenize_sentence(sentence):
+    return word_tokenize(sentence.strip().lower(), language="english")
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_json_without_duplicate_keys(path):
+    def reject_duplicate_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(
+                    "Duplicate JSON key {!r} found in {}".format(key, path)
+                )
+            result[key] = value
+        return result
+
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f, object_pairs_hook=reject_duplicate_keys)
+
+
+def attach_text_augmentations(train_data, data_dir, task, max_pos_len, emb_vocab):
+    """
+    Attach reviewed augmentation candidates to training records by QID.
+
+    The original query remains the first candidate. Invalid individual
+    candidates are rejected without dropping the original training sample.
+    """
+    augmentation_files = {
+        "charades": "charades_sta_train_aug.json",
+        "activitynet": "train_aug.json",
+    }
+    if task not in augmentation_files:
+        raise ValueError(
+            "Text augmentation supports only task='charades' or "
+            "task='activitynet'; received {!r}".format(task)
+        )
+
+    augmentation_path = os.path.join(data_dir, augmentation_files[task])
+    if not os.path.isfile(augmentation_path):
+        raise FileNotFoundError(
+            "Text augmentation is enabled, but the file does not exist: {}".format(
+                augmentation_path
+            )
+        )
+
+    augmentation_data = _load_json_without_duplicate_keys(augmentation_path)
+    if not isinstance(augmentation_data, dict):
+        raise ValueError("The augmentation JSON root must be an object keyed by QID.")
+
+    qids = [str(record["qid"]) for record in train_data]
+    if len(qids) != len(set(qids)):
+        raise ValueError("Duplicate QIDs were found in the original training split.")
+
+    source_qids = set(qids)
+    augmentation_qids = set(str(qid) for qid in augmentation_data.keys())
+    missing_qids = source_qids - augmentation_qids
+    unknown_qids = augmentation_qids - source_qids
+    if missing_qids or unknown_qids:
+        raise ValueError(
+            "Augmentation QID mismatch: missing={}, unknown={}".format(
+                len(missing_qids), len(unknown_qids)
+            )
+        )
+
+    accepted_two = 0
+    accepted_one = 0
+    accepted_zero = 0
+    rejected_candidates = 0
+    rejection_reasons = {
+        "empty": 0,
+        "duplicate_or_original": 0,
+        "too_long": 0,
+        "new_oov": 0,
+    }
+
+    for record in train_data:
+        qid = str(record["qid"])
+        item = augmentation_data[qid]
+        if not isinstance(item, dict):
+            raise ValueError("Augmentation entry for {} must be an object.".format(qid))
+        if "original" not in item or "augmented" not in item:
+            raise ValueError(
+                "Augmentation entry for {} must contain 'original' and 'augmented'.".format(
+                    qid
+                )
+            )
+        if not isinstance(item["original"], str):
+            raise ValueError("The original field for {} must be a string.".format(qid))
+        if _tokenize_sentence(item["original"]) != record["words"]:
+            raise ValueError(
+                "Original text does not match the source query for QID {}.".format(qid)
+            )
+
+        candidates = item["augmented"]
+        if not isinstance(candidates, list) or len(candidates) > 2:
+            raise ValueError(
+                "The augmented field for {} must be a list with at most two items.".format(
+                    qid
+                )
+            )
+
+        accepted_words = []
+        seen_candidates = set()
+        for candidate in candidates:
+            if not isinstance(candidate, str):
+                raise ValueError(
+                    "Every augmented candidate for {} must be a string.".format(qid)
+                )
+
+            candidate_words = _tokenize_sentence(candidate)
+            candidate_key = tuple(candidate_words)
+            if not candidate_words:
+                rejection_reasons["empty"] += 1
+                rejected_candidates += 1
+                continue
+            if candidate_words == record["words"] or candidate_key in seen_candidates:
+                rejection_reasons["duplicate_or_original"] += 1
+                rejected_candidates += 1
+                continue
+            if len(candidate_words) > max_pos_len:
+                rejection_reasons["too_long"] += 1
+                rejected_candidates += 1
+                continue
+
+            # Any newly introduced alphabetic token must have a real GloVe
+            # entry. Existing OOV tokens in the original sentence retain IMG's
+            # original UNK behavior.
+            added_tokens = Counter(candidate_words) - Counter(record["words"])
+            new_oov = [
+                token for token in added_tokens
+                if re.search(r"[A-Za-z]", token) and token not in emb_vocab
+            ]
+            if new_oov:
+                rejection_reasons["new_oov"] += 1
+                rejected_candidates += 1
+                continue
+
+            accepted_words.append(candidate_words)
+            seen_candidates.add(candidate_key)
+
+        record["augmented_words"] = accepted_words
+        if len(accepted_words) == 2:
+            accepted_two += 1
+        elif len(accepted_words) == 1:
+            accepted_one += 1
+        else:
+            accepted_zero += 1
+
+    metadata = {
+        "path": augmentation_path,
+        "sha256": _sha256_file(augmentation_path),
+        "version": TEXT_AUG_VERSION,
+        "samples_two": accepted_two,
+        "samples_one": accepted_one,
+        "samples_zero": accepted_zero,
+        "rejected_candidates": rejected_candidates,
+        "rejection_reasons": rejection_reasons,
+    }
+    print(
+        "[TEXT AUG] two={}, one={}, zero={}, rejected_candidates={}".format(
+            accepted_two, accepted_one, accepted_zero, rejected_candidates
+        ),
+        flush=True,
+    )
+    print("[TEXT AUG] rejection reasons: {}".format(rejection_reasons), flush=True)
+    return metadata
+
 # def bert_embedding(sentence, tokenizer):
 #     query_token = tokenizer(sentence, return_tensors="pt", padding=True)
 #     word_lens = query_token['attention_mask'].sum(dim=1)
@@ -163,16 +345,21 @@ def filter_glove_embedding(word_dict, glove_path):
     return np.asarray(vectors)
 
 
-def vocab_emb_gen(datasets, emb_path):
-    # generate word dict and vectors
-    emb_vocab = load_glove(emb_path)
+def vocab_emb_gen(datasets, emb_path, emb_vocab=None):
+    # Generate word and character dictionaries from original and (when enabled)
+    # augmented training texts. Validation/test records remain original-only.
+    if emb_vocab is None:
+        emb_vocab = load_glove(emb_path)
     word_counter, char_counter = Counter(), Counter()
     for data in datasets:
         for record in data:
-            for word in record['words']:
-                word_counter[word] += 1
-                for char in list(word):
-                    char_counter[char] += 1
+            text_candidates = [record['words']]
+            text_candidates.extend(record.get('augmented_words', []))
+            for words in text_candidates:
+                for word in words:
+                    word_counter[word] += 1
+                    for char in list(word):
+                        char_counter[char] += 1
     word_vocab = list()
     for word, _ in word_counter.most_common():
         if word in emb_vocab:
@@ -187,23 +374,60 @@ def vocab_emb_gen(datasets, emb_path):
     return word_dict, char_dict, vectors
 
 
+def _encode_text_words(words, word_dict, char_dict, max_pos_len):
+    word_ids, char_ids = [], []
+    for word in words[:max_pos_len]:
+        word_id = word_dict[word] if word in word_dict else word_dict[UNK]
+        char_id = [
+            char_dict[char] if char in char_dict else char_dict[UNK]
+            for char in word
+        ]
+        word_ids.append(word_id)
+        char_ids.append(char_id)
+    return word_ids, char_ids
+
+
 def dataset_gen(data, vfeat_lens, word_dict, char_dict, max_pos_len, scope):
     dataset = list()
     for record in tqdm(data, total=len(data), desc='process {} data'.format(scope)):
         vid = record['vid']
         if vid not in vfeat_lens:
             continue
-        s_ind, e_ind, _ = time_to_index(record['s_time'], record['e_time'], vfeat_lens[vid], record['duration'])
-        word_ids, char_ids = [], []
-        for word in record['words'][0:max_pos_len]:
-            word_id = word_dict[word] if word in word_dict else word_dict[UNK]
-            char_id = [char_dict[char] if char in char_dict else char_dict[UNK] for char in word]
-            word_ids.append(word_id)
-            char_ids.append(char_id)
-        result = {'sample_id': record['sample_id'], 'vid': record['vid'],'qid':record['qid'], 's_time': record['s_time'],
-                  'e_time': record['e_time'], 'duration': record['duration'], 'words': record['words'],
-                  's_ind': int(s_ind), 'e_ind': int(e_ind),'v_len': vfeat_lens[vid], 'w_ids': word_ids,
-                  'c_ids': char_ids}
+        s_ind, e_ind, _ = time_to_index(
+            record['s_time'], record['e_time'], vfeat_lens[vid], record['duration']
+        )
+
+        original_word_ids, original_char_ids = _encode_text_words(
+            record['words'], word_dict, char_dict, max_pos_len
+        )
+        result = {
+            'sample_id': record['sample_id'],
+            'vid': record['vid'],
+            'qid': record['qid'],
+            's_time': record['s_time'],
+            'e_time': record['e_time'],
+            'duration': record['duration'],
+            'words': record['words'],
+            's_ind': int(s_ind),
+            'e_ind': int(e_ind),
+            'v_len': vfeat_lens[vid],
+            'w_ids': original_word_ids,
+            'c_ids': original_char_ids,
+        }
+
+        # Only the training split receives alternative text candidates. The
+        # original remains candidate zero, including samples with no accepted
+        # augmentation (one candidate total).
+        if scope == 'train' and 'augmented_words' in record:
+            candidate_words = [record['words']] + record['augmented_words']
+            encoded_candidates = [
+                _encode_text_words(words, word_dict, char_dict, max_pos_len)
+                for words in candidate_words
+            ]
+            result['augmented_words'] = record['augmented_words']
+            result['w_ids_candidates'] = [item[0] for item in encoded_candidates]
+            result['c_ids_candidates'] = [item[1] for item in encoded_candidates]
+
         dataset.append(result)
     return dataset
 
@@ -212,22 +436,98 @@ def gen_or_load_dataset(configs,new_json,old_json):
     if not os.path.exists(configs.save_dir):
         os.makedirs(configs.save_dir)
     data_dir = os.path.join('data', 'dataset', configs.task)
-    if configs.task=="charadesAM":
+    if configs.task == "charadesAM":
         data_dir = os.path.join('data', 'dataset', 'charades')
-    
-    if configs.task == 'charades' or configs.task =='charadesAM':
+
+    text_aug_enabled = bool(getattr(configs, "text_aug", False))
+    augmentation_metadata = None
+    if text_aug_enabled:
+        if configs.task not in ("charades", "activitynet"):
+            raise ValueError(
+                "--text_aug supports only --task charades or --task activitynet."
+            )
+        if configs.visual_features != "i3d":
+            raise ValueError(
+                "--text_aug currently supports the GloVe word/character input path "
+                "(--visual_features i3d) only."
+            )
+        if configs.suffix is None:
+            raise ValueError(
+                "--text_aug requires a non-empty --suffix to isolate its PKL/checkpoints."
+            )
+        augmentation_filename = (
+            "charades_sta_train_aug.json"
+            if configs.task == "charades"
+            else "train_aug.json"
+        )
+        augmentation_path = os.path.join(data_dir, augmentation_filename)
+        if not os.path.isfile(augmentation_path):
+            raise FileNotFoundError(
+                "Missing AI-reviewed training augmentation file: {}".format(
+                    augmentation_path
+                )
+            )
+        augmentation_metadata = {
+            "path": augmentation_path,
+            "sha256": _sha256_file(augmentation_path),
+            "version": TEXT_AUG_VERSION,
+        }
+
+    if configs.suffix is None:
+        save_path = os.path.join(
+            configs.save_dir,
+            "_".join([configs.task, configs.visual_features, str(configs.max_pos_len)]) + ".pkl"
+        )
+    else:
+        save_path = os.path.join(
+            configs.save_dir,
+            "_".join([
+                configs.task,
+                configs.visual_features,
+                str(configs.max_pos_len),
+                configs.suffix
+            ]) + ".pkl"
+        )
+
+    if os.path.exists(save_path):
+        dataset = load_pickle(save_path)
+        cached_text_aug = bool(dataset.get("text_aug_enabled", False))
+        if cached_text_aug != text_aug_enabled:
+            raise RuntimeError(
+                "Cache augmentation mode mismatch for {}: cache={}, requested={}. "
+                "Choose a separate --suffix and regenerate the cache.".format(
+                    save_path, cached_text_aug, text_aug_enabled
+                )
+            )
+        if text_aug_enabled:
+            if dataset.get("text_aug_sha256") != augmentation_metadata["sha256"]:
+                raise RuntimeError(
+                    "The augmentation JSON has changed since this PKL was built. "
+                    "Delete only this augmentation PKL and rebuild it."
+                )
+            if dataset.get("text_aug_version") != TEXT_AUG_VERSION:
+                raise RuntimeError(
+                    "The cached text augmentation version is incompatible. "
+                    "Delete only this augmentation PKL and rebuild it."
+                )
+            for record in dataset["train_set"]:
+                if (
+                    "w_ids_candidates" not in record
+                    or "c_ids_candidates" not in record
+                    or len(record["w_ids_candidates"]) != len(record["c_ids_candidates"])
+                    or not record["w_ids_candidates"]
+                ):
+                    raise RuntimeError(
+                        "The cached training records do not contain valid encoded "
+                        "text candidates. Delete this augmentation PKL and rebuild it."
+                    )
+        return dataset
+
+    if configs.task == 'charades' or configs.task == 'charadesAM':
         feature_dir = os.path.join('data', 'features', 'charades', 'i3d_video')
     else:
         feature_dir = os.path.join('data', 'features', 'charades', 'c3d_video')
-    
-    if configs.suffix is None:
-        save_path = os.path.join(configs.save_dir,'_'.join([configs.task,configs.visual_features,str(configs.max_pos_len)]) +'.pkl')
-    else:
-        save_path = os.path.join(configs.save_dir,'_'.join([configs.task,configs.visual_features,str(configs.max_pos_len),suffix])+'.pkl')
-    if os.path.exists(save_path):
-        dataset = load_pickle(save_path)
-        return dataset
-    
+
     emb_path = os.path.join('data', 'features', 'glove.840B.300d.txt')
     # load video feature length
     vfeat_lens=new_json
@@ -247,9 +547,26 @@ def gen_or_load_dataset(configs,new_json,old_json):
         raise ValueError('Unknown task {}!!!'.format(configs.task))
     
     train_data, val_data, test_data = processor.convert(data_dir)
-    # generate dataset
+
+    # Load the GloVe vocabulary once. Newly introduced alphabetic tokens in
+    # approved candidates must have an existing 840B entry; no new vectors are
+    # synthesized and the original UNK initialization remains unchanged.
+    emb_vocab = load_glove(emb_path)
+    if text_aug_enabled:
+        augmentation_metadata = attach_text_augmentations(
+            train_data=train_data,
+            data_dir=data_dir,
+            task=configs.task,
+            max_pos_len=configs.max_pos_len,
+            emb_vocab=emb_vocab,
+        )
+
+    # Augmented words are counted only from train_data. Validation/test remain
+    # original-only and keep the existing split and evaluation behavior.
     data_list = [train_data, test_data] if val_data is None else [train_data, val_data, test_data]
-    word_dict, char_dict, vectors = vocab_emb_gen(data_list, emb_path)
+    word_dict, char_dict, vectors = vocab_emb_gen(
+        data_list, emb_path, emb_vocab=emb_vocab
+    )
     
     train_set = dataset_gen(train_data, vfeat_lens, word_dict, char_dict, configs.max_pos_len, 'train')
     val_set = None if val_data is None else dataset_gen(val_data, old_vfeat_lens, word_dict, char_dict,
@@ -257,8 +574,34 @@ def gen_or_load_dataset(configs,new_json,old_json):
     test_set = dataset_gen(test_data, old_vfeat_lens, word_dict, char_dict, configs.max_pos_len, 'test')
     # save dataset
     n_val = 0 if val_set is None else len(val_set)
-    dataset = {'train_set': train_set, 'val_set': val_set, 'test_set': test_set, 'word_dict': word_dict,
-               'char_dict': char_dict, 'word_vector': vectors, 'n_train': len(train_set), 'n_val': n_val,
-               'n_test': len(test_set), 'n_words': len(word_dict), 'n_chars': len(char_dict)}
+    dataset = {
+        'train_set': train_set,
+        'val_set': val_set,
+        'test_set': test_set,
+        'word_dict': word_dict,
+        'char_dict': char_dict,
+        'word_vector': vectors,
+        'n_train': len(train_set),
+        'n_val': n_val,
+        'n_test': len(test_set),
+        'n_words': len(word_dict),
+        'n_chars': len(char_dict),
+        'text_aug_enabled': text_aug_enabled,
+    }
+    if text_aug_enabled:
+        dataset.update({
+            'text_aug_version': augmentation_metadata['version'],
+            'text_aug_file': os.path.basename(augmentation_metadata['path']),
+            'text_aug_sha256': augmentation_metadata['sha256'],
+            'text_aug_samples_two': sum(
+                len(record.get('w_ids_candidates', [])) == 3 for record in train_set
+            ),
+            'text_aug_samples_one': sum(
+                len(record.get('w_ids_candidates', [])) == 2 for record in train_set
+            ),
+            'text_aug_samples_zero': sum(
+                len(record.get('w_ids_candidates', [])) == 1 for record in train_set
+            ),
+        })
     save_pickle(dataset, save_path)
     return dataset
