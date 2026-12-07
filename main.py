@@ -98,6 +98,20 @@ if configs.text_aug:
         parser.error('--text_aug training requires an explicit fixed --seed for reproducibility')
     if configs.suffix is None:
         configs.suffix = 'strict_syntax_aug_v1'
+    augmentation_filename = (
+        'charades_sta_train_aug.json'
+        if configs.task == 'charades'
+        else 'train_aug.json'
+    )
+    augmentation_path = os.path.join(
+        'data', 'dataset', configs.task, augmentation_filename
+    )
+    if not os.path.isfile(augmentation_path):
+        parser.error(
+            'Missing AI-reviewed training augmentation file: {}'.format(
+                augmentation_path
+            )
+        )
 
 # Feature-specific Gaussian-CDL defaults for the four validated experiment setups.
 # Explicit CLI arguments always take precedence over these defaults.
