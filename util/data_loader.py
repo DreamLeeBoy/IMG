@@ -20,9 +20,16 @@ def get_saliency(s,e,length,max_n=2):
 
     return pos,neg
 class Dataset(torch.utils.data.Dataset):
-    def __init__(self, dataset, video_features, audio_features,text_features, mode='test'):
+    def __init__(
+        self, dataset, video_features, audio_features, text_features,
+        mode='test', seed=None
+    ):
         super(Dataset, self).__init__()
-        self.dataset = dataset       
+        self.dataset = dataset
+        self.mode = mode
+        # Use a private RNG so text selection does not consume the global
+        # Python random stream used by get_saliency().
+        self.text_rng = random.Random(seed)
         for key in video_features.keys():
             if len(video_features[key].shape) == 4:
                 video_features[key] = video_features[key].squeeze()
@@ -42,7 +49,23 @@ class Dataset(torch.utils.data.Dataset):
 
         s_ind, e_ind = int(record['s_ind']), int(record['e_ind'])
         pos_clip_indices,neg_clip_indices=get_saliency(s_ind,e_ind,len(video_feature))
-        word_ids, char_ids = record['w_ids'], record['c_ids']
+        if self.mode == 'train' and 'w_ids_candidates' in record:
+            word_candidates = record['w_ids_candidates']
+            char_candidates = record['c_ids_candidates']
+            if (
+                not word_candidates
+                or len(word_candidates) != len(char_candidates)
+            ):
+                raise RuntimeError(
+                    "Invalid encoded text candidates for QID {}".format(record['qid'])
+                )
+            selected_idx = self.text_rng.randrange(len(word_candidates))
+            word_ids = word_candidates[selected_idx]
+            char_ids = char_candidates[selected_idx]
+        else:
+            # Evaluation always uses the original query.
+            word_ids, char_ids = record['w_ids'], record['c_ids']
+
         return record, video_feature, audio_feature,text_features, word_ids, char_ids, s_ind, e_ind,pos_clip_indices,neg_clip_indices
 
     def __len__(self):
@@ -148,7 +171,14 @@ def test_collate_fn(data):
     return records, vfeats, vfeat_lens, afeats,tfeats,tfeat_lens, word_ids, char_ids, s_labels, e_labels
 
 def get_train_loader(dataset, video_features, audio_features,text_features, configs):
-    train_set = Dataset(dataset=dataset, video_features=video_features, audio_features=audio_features,text_features=text_features, mode='train')
+    train_set = Dataset(
+        dataset=dataset,
+        video_features=video_features,
+        audio_features=audio_features,
+        text_features=text_features,
+        mode='train',
+        seed=getattr(configs, 'seed', None),
+    )
     train_loader = torch.utils.data.DataLoader(dataset=train_set, batch_size=configs.batch_size, shuffle=True,
                                                collate_fn=train_collate_fn, num_workers=0)
     return train_loader
