@@ -978,6 +978,183 @@ class ConditionedPredictor(nn.Module):
 
         return KD_loss
 
+class QueryConditionedAudioVisualInteraction(nn.Module):
+    """
+    Query-conditioned audio-visual interaction.
+
+    For every visual time step, this module retrieves relevant audio context.
+    The retrieval score combines:
+      1) projected visual-audio feature similarity,
+      2) agreement between visual-to-text and audio-to-text token attention,
+      3) a learnable relative temporal bias.
+
+    Unlike scalar importance fusion, the resulting audio context is selected
+    separately for each visual position and conditioned on the query tokens.
+    """
+
+    def __init__(self, dim, drop_rate=0.0):
+        super(QueryConditionedAudioVisualInteraction, self).__init__()
+        self.video_relation = nn.Linear(dim, dim, bias=False)
+        self.audio_relation = nn.Linear(dim, dim, bias=False)
+
+        self.video_query = nn.Linear(dim, dim, bias=False)
+        self.audio_query = nn.Linear(dim, dim, bias=False)
+        self.query_key_video = nn.Linear(dim, dim, bias=False)
+        self.query_key_audio = nn.Linear(dim, dim, bias=False)
+        self.query_value = nn.Linear(dim, dim, bias=False)
+
+        self.audio_value = nn.Linear(dim, dim, bias=False)
+        self.audio_output = nn.Linear(dim, dim, bias=False)
+
+        time_hidden = max(8, dim // 4)
+        self.relative_time_bias = nn.Sequential(
+            nn.Linear(1, time_hidden),
+            nn.Tanh(),
+            nn.Linear(time_hidden, 1, bias=False)
+        )
+
+        self.av_logit_scale = nn.Parameter(torch.tensor(math.log(10.0)))
+        self.query_logit_scale = nn.Parameter(torch.tensor(math.log(10.0)))
+        self.semantic_weight = nn.Parameter(torch.tensor(1.0))
+
+        self.gate = nn.Sequential(
+            nn.Linear(dim * 3, dim),
+            nn.GELU(),
+            nn.Dropout(drop_rate),
+            nn.Linear(dim, 1)
+        )
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.dropout = nn.Dropout(drop_rate)
+
+    def forward(self, video_features, audio_features,
+                query_video_features, query_audio_features,
+                video_mask, query_mask):
+        """
+        Args:
+            video_features:       [B, Tv, D], query-enhanced visual features.
+            audio_features:       [B, Ta, D], query-enhanced audio features.
+            query_video_features: [B, N, D], visual-stream query tokens.
+            query_audio_features: [B, N, D], audio-stream query tokens.
+            video_mask:           [B, Tv]. Audio and video use the same
+                                  temporal grid in the current IMG data loader.
+            query_mask:           [B, N].
+
+        Returns:
+            Fused visual sequence [B, Tv, D].
+        """
+        _, video_len, _ = video_features.shape
+        audio_len = audio_features.size(1)
+        if video_mask.size(1) != video_len or video_mask.size(1) != audio_len:
+            raise ValueError(
+                "QAVI expects audio/video features on the same temporal grid "
+                "because IMG supplies a shared video/audio mask."
+            )
+
+        query_valid = query_mask.to(dtype=torch.bool)
+
+        # 1) Direct visual-audio compatibility in a learned common space.
+        video_relation = F.normalize(
+            self.video_relation(video_features), p=2, dim=-1, eps=1e-6
+        )
+        audio_relation = F.normalize(
+            self.audio_relation(audio_features), p=2, dim=-1, eps=1e-6
+        )
+        av_similarity = torch.bmm(
+            video_relation, audio_relation.transpose(1, 2)
+        )
+
+        # 2) Text-token attention distributions for each modality.
+        # Both distributions index the same query-token positions, so their
+        # similarity measures whether audio and video support similar words.
+        query_scale = self.query_logit_scale.exp().clamp(max=100.0)
+
+        video_query = F.normalize(
+            self.video_query(video_features), p=2, dim=-1, eps=1e-6
+        )
+        query_video_key = F.normalize(
+            self.query_key_video(query_video_features),
+            p=2, dim=-1, eps=1e-6
+        )
+        video_query_logits = torch.bmm(
+            video_query, query_video_key.transpose(1, 2)
+        ) * query_scale
+        video_query_logits = video_query_logits.masked_fill(
+            ~query_valid.unsqueeze(1), -1e4
+        )
+        video_to_text = torch.softmax(video_query_logits, dim=-1)
+
+        audio_query = F.normalize(
+            self.audio_query(audio_features), p=2, dim=-1, eps=1e-6
+        )
+        query_audio_key = F.normalize(
+            self.query_key_audio(query_audio_features),
+            p=2, dim=-1, eps=1e-6
+        )
+        audio_query_logits = torch.bmm(
+            audio_query, query_audio_key.transpose(1, 2)
+        ) * query_scale
+        audio_query_logits = audio_query_logits.masked_fill(
+            ~query_valid.unsqueeze(1), -1e4
+        )
+        audio_to_text = torch.softmax(audio_query_logits, dim=-1)
+
+        semantic_alignment = torch.bmm(
+            F.normalize(video_to_text, p=2, dim=-1, eps=1e-6),
+            F.normalize(audio_to_text, p=2, dim=-1, eps=1e-6).transpose(1, 2)
+        )
+
+        # 3) Learn a soft relative-time prior. It allows small audio/video
+        # offsets without forcing strict one-to-one frame alignment.
+        video_positions = torch.linspace(
+            0.0, 1.0, steps=video_len,
+            device=video_features.device, dtype=video_features.dtype
+        ).view(1, video_len, 1)
+        audio_positions = torch.linspace(
+            0.0, 1.0, steps=audio_len,
+            device=audio_features.device, dtype=audio_features.dtype
+        ).view(1, 1, audio_len)
+        relative_time = video_positions - audio_positions
+        time_bias = self.relative_time_bias(
+            relative_time.unsqueeze(-1)
+        ).squeeze(-1)
+
+        av_scale = self.av_logit_scale.exp().clamp(max=100.0)
+        semantic_scale = F.softplus(self.semantic_weight)
+        relation_scores = (
+            av_scale * av_similarity
+            + semantic_scale * semantic_alignment
+            + time_bias
+        )
+
+        # Audio padding must never be used as a key/value.
+        audio_valid = video_mask.to(dtype=torch.bool)
+        relation_scores = relation_scores.masked_fill(
+            ~audio_valid.unsqueeze(1), -1e4
+        )
+        cross_attention = torch.softmax(relation_scores, dim=-1)
+
+        # 4) Retrieve query-relevant audio information for every visual step.
+        audio_context = torch.bmm(
+            cross_attention, self.audio_value(audio_features)
+        )
+        audio_context = self.audio_output(audio_context)
+        query_context = torch.bmm(
+            video_to_text, self.query_value(query_video_features)
+        )
+
+        # 5) Query-conditioned residual injection. The scalar gate is local
+        # to each time step; it is not a video-level audio-importance score.
+        gate_input = torch.cat(
+            [video_features, audio_context, query_context], dim=-1
+        )
+        local_gate = torch.sigmoid(self.gate(gate_input))
+        fused = self.norm(
+            video_features + self.dropout(local_gate * audio_context)
+        )
+
+        return fused * video_mask.to(dtype=fused.dtype).unsqueeze(-1)
+
+
 class LocalAudioFusion(nn.Module):
     def __init__(self, dim,num_heads,  drop_rate=0.0):
         super(LocalAudioFusion, self).__init__()  
