@@ -80,7 +80,6 @@ parser.add_argument('--kl_lamb', type=float, default=10, help='KD lamb')
 parser.add_argument('--slot_layers', type=int, default=3, help='slotAtt layers')
 parser.add_argument('--max_n', type=int, default=2, help='saliency num')
 configs = parser.parse_args()
-print('[QAVI CONFIG] use_qavi={}'.format(configs.use_qavi), flush=True)
 
 # Feature-specific Gaussian-CDL defaults for the four validated experiment setups.
 # Explicit CLI arguments always take precedence over these defaults.
@@ -218,6 +217,7 @@ model_dir = os.path.join(home_dir, "model")
 if configs.mode.lower() == 'train':
     if not os.path.exists(model_dir):
         os.makedirs(model_dir)
+    print('[QAVI CONFIG] use_qavi={}'.format(configs.use_qavi), flush=True)
     eval_period = num_train_batches // 2
     save_json(vars(configs), os.path.join(model_dir, 'configs.json'), sort_keys=True, save_pretty=True)
     # build model
@@ -390,6 +390,7 @@ elif configs.mode.lower() == 'test':
     pre_configs.setdefault("use_qavi", 0)
     parser.set_defaults(**pre_configs)
     configs = parser.parse_args()
+    print('[QAVI CONFIG] use_qavi={} (checkpoint config)'.format(configs.use_qavi), flush=True)
     if text_features is None:
         model = IMGNet(configs=configs, word_vectors=dataset['word_vector']).to(device)
     else:
