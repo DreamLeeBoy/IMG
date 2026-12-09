@@ -59,7 +59,30 @@ class Dataset(torch.utils.data.Dataset):
                 raise RuntimeError(
                     "Invalid encoded text candidates for QID {}".format(record['qid'])
                 )
-            selected_idx = self.text_rng.randrange(len(word_candidates))
+            # Weighted random sampling:
+            # Original: 70%
+            # Augmentation 1: 15%
+            # Augmentation 2: 15%
+
+            num_candidates = len(word_candidates)
+
+            if num_candidates == 3:
+                weights = [0.70, 0.15, 0.15]
+            elif num_candidates == 2:
+                weights = [0.70, 0.30]
+            elif num_candidates == 1:
+                weights = [1.0]
+            else:
+                raise RuntimeError(
+                    "Unexpected number of text candidates: {}".format(num_candidates)
+                )
+
+            selected_idx = self.text_rng.choices(
+                range(num_candidates),
+                weights=weights,
+                k=1
+            )[0]
+
             word_ids = word_candidates[selected_idx]
             char_ids = char_candidates[selected_idx]
         else:
