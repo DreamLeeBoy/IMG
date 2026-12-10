@@ -3,8 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from model.layers import CrossMultiHeadAttentionBlock, DownSample,Embedding, ParameterPredictor,VisualProjection,CQAttention,MultiScaleFusion,ConvBlockEncoder,HighLightLayer, \
     ConditionedPredictor,PositionalEmbedding, WeightedPool,FeatureEncoder, LocalAudioFusion,EventAudioFusion,GlobalAudioFusion,Encoder, \
-            FusionLayerAV, SequentialQueryAttention, PositionalEncoding, VideoTextConcatenate,MultiHeadAttentionBlock, \
-            QueryConditionedAudioVisualInteraction
+            FusionLayerAV, SequentialQueryAttention, PositionalEncoding, VideoTextConcatenate,MultiHeadAttentionBlock
 from transformers import AdamW, get_linear_schedule_with_warmup
 import random
 from IPython import embed
@@ -67,42 +66,15 @@ class IMGNet(nn.Module):
         self.cq_concatv = VideoTextConcatenate(dim=configs.dim)
         self.cq_attentiona = CQAttention(dim=configs.dim, drop_rate=configs.drop_rate)
         self.cq_concata = VideoTextConcatenate(dim=configs.dim)
-        self.use_qavi = bool(getattr(configs, "use_qavi", 1))
-        if self.use_qavi:
-            self.query_conditioned_av = QueryConditionedAudioVisualInteraction(
-                dim=configs.dim, drop_rate=configs.drop_rate
-            )
-            # QAVI replaces the scalar importance-controlled fusion path.
-            self.PPmodule = None
-            self.local_audio_fusion = None
-            self.event_audio_fusion = None
-            self.global_audio_fusion = None
-            self.down_sample = None
-        else:
-            self.query_conditioned_av = None
-            # Original IMG fusion path, kept intact for controlled ablations.
-            self.PPmodule = ParameterPredictor(dim=configs.dim)
-            self.local_audio_fusion = LocalAudioFusion(
-                dim=configs.dim, num_heads=configs.num_heads,
-                drop_rate=configs.drop_rate
-            )
-            self.event_audio_fusion = EventAudioFusion(
-                dim=configs.dim, num_heads=configs.num_heads,
-                event_num=configs.event_num, slot_layers=configs.slot_layers,
-                drop_rate=configs.drop_rate
-            )
-            self.global_audio_fusion = GlobalAudioFusion(
-                dim=configs.dim, num_heads=configs.num_heads,
-                drop_rate=configs.drop_rate
-            )
-            self.down_sample = MultiScaleFusion(
-                dim=configs.dim, layers=configs.layers,
-                drop_rate=configs.drop_rate
-            )
+        self.PPmodule= ParameterPredictor(dim=configs.dim)
 
+        self.local_audio_fusion = LocalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
+        self.event_audio_fusion = EventAudioFusion(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
+        self.global_audio_fusion = GlobalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
         self.saliency_proj_v=nn.Linear(configs.dim,1)
         self.saliency_proj_a=nn.Linear(configs.dim,1)
         self.saliency_proj_av=nn.Linear(configs.dim,1)
+        self.down_sample = MultiScaleFusion(dim=configs.dim,layers=configs.layers,drop_rate=configs.drop_rate)
         
         self.init_parameters()
 
@@ -147,29 +119,19 @@ class IMGNet(nn.Module):
         v_score=self.saliency_proj_v(vt_features).squeeze(-1)
         a_score=self.saliency_proj_a(at_features).squeeze(-1)
 
-        if self.use_qavi:
-            # QAVI performs query-conditioned, time-dependent audio retrieval.
-            fuse = self.query_conditioned_av(
-                vt_features, at_features, queryv_features, querya_features,
-                va_mask, q_mask
-            )
-            # Keep the forward tuple stable; the importance predictor is not
-            # part of the QAVI architecture or its training objective.
-            param_a = vt_features.new_zeros(vt_features.size(0))
-        else:
-            ap, o_ap = self.PPmodule(vt_features, at_features, va_mask, p_warm)
-            fuse1 = self.local_audio_fusion(vt_features, at_features, ap, va_mask)
-            fuse2 = self.event_audio_fusion(vt_features, at_features, ap, va_mask)
-            fuse3 = self.global_audio_fusion(vt_features, at_features, ap, va_mask)
-            fuse = self.down_sample(fuse1, fuse2, fuse3, va_mask)
-            param_a = o_ap.squeeze(1).squeeze(-1)
+        ap,o_ap = self.PPmodule(vt_features,at_features,va_mask,p_warm)
+
+        fuse1 =  self.local_audio_fusion(vt_features,at_features,ap,va_mask)
+        fuse2 = self.event_audio_fusion(vt_features,at_features,ap,va_mask)
+        fuse3 =  self.global_audio_fusion(vt_features,at_features,ap,va_mask)
+        fuse = self.down_sample(fuse1,fuse2,fuse3,va_mask)
         av_score=self.saliency_proj_av(fuse).squeeze(-1)
 
 
         start_logits_av, end_logits_av = self.predictor_av(fuse, mask=va_mask)
         start_logits_v, end_logits_v = self.predictor_v(vt_features, mask=va_mask)
         start_logits_a, end_logits_a = self.predictor_a(at_features, mask=va_mask)
-        return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a
+        return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1)
         
     def extract_index(self, start_logits, end_logits):
         return self.predictor_v.extract_index(start_logits=start_logits, end_logits=end_logits)
@@ -274,42 +236,15 @@ class IMGNet4VLM(nn.Module):
         self.cq_concatv = VideoTextConcatenate(dim=configs.dim)
         self.cq_attentiona = CQAttention(dim=configs.dim, drop_rate=configs.drop_rate)
         self.cq_concata = VideoTextConcatenate(dim=configs.dim)
-        self.use_qavi = bool(getattr(configs, "use_qavi", 1))
-        if self.use_qavi:
-            self.query_conditioned_av = QueryConditionedAudioVisualInteraction(
-                dim=configs.dim, drop_rate=configs.drop_rate
-            )
-            # QAVI replaces the scalar importance-controlled fusion path.
-            self.PPmodule = None
-            self.local_audio_fusion = None
-            self.event_audio_fusion = None
-            self.global_audio_fusion = None
-            self.down_sample = None
-        else:
-            self.query_conditioned_av = None
-            # Original IMG fusion path, kept intact for controlled ablations.
-            self.PPmodule = ParameterPredictor(dim=configs.dim)
-            self.local_audio_fusion = LocalAudioFusion(
-                dim=configs.dim, num_heads=configs.num_heads,
-                drop_rate=configs.drop_rate
-            )
-            self.event_audio_fusion = EventAudioFusion(
-                dim=configs.dim, num_heads=configs.num_heads,
-                event_num=configs.event_num, slot_layers=configs.slot_layers,
-                drop_rate=configs.drop_rate
-            )
-            self.global_audio_fusion = GlobalAudioFusion(
-                dim=configs.dim, num_heads=configs.num_heads,
-                drop_rate=configs.drop_rate
-            )
-            self.down_sample = MultiScaleFusion(
-                dim=configs.dim, layers=configs.layers,
-                drop_rate=configs.drop_rate
-            )
+        self.PPmodule= ParameterPredictor(dim=configs.dim)
 
+        self.local_audio_fusion = LocalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
+        self.event_audio_fusion = EventAudioFusion(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
+        self.global_audio_fusion = GlobalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
         self.saliency_proj_v=nn.Linear(configs.dim,1)
         self.saliency_proj_a=nn.Linear(configs.dim,1)
         self.saliency_proj_av=nn.Linear(configs.dim,1)
+        self.down_sample = MultiScaleFusion(dim=configs.dim,layers=configs.layers,drop_rate=configs.drop_rate)
         
         self.init_parameters()
 
@@ -354,29 +289,19 @@ class IMGNet4VLM(nn.Module):
         v_score=self.saliency_proj_v(vt_features).squeeze(-1)
         a_score=self.saliency_proj_a(at_features).squeeze(-1)
 
-        if self.use_qavi:
-            # QAVI performs query-conditioned, time-dependent audio retrieval.
-            fuse = self.query_conditioned_av(
-                vt_features, at_features, queryv_features, querya_features,
-                va_mask, q_mask
-            )
-            # Keep the forward tuple stable; the importance predictor is not
-            # part of the QAVI architecture or its training objective.
-            param_a = vt_features.new_zeros(vt_features.size(0))
-        else:
-            ap, o_ap = self.PPmodule(vt_features, at_features, va_mask, p_warm)
-            fuse1 = self.local_audio_fusion(vt_features, at_features, ap, va_mask)
-            fuse2 = self.event_audio_fusion(vt_features, at_features, ap, va_mask)
-            fuse3 = self.global_audio_fusion(vt_features, at_features, ap, va_mask)
-            fuse = self.down_sample(fuse1, fuse2, fuse3, va_mask)
-            param_a = o_ap.squeeze(1).squeeze(-1)
+        ap,o_ap = self.PPmodule(vt_features,at_features,va_mask,p_warm)
+
+        fuse1 =  self.local_audio_fusion(vt_features,at_features,ap,va_mask)
+        fuse2 = self.event_audio_fusion(vt_features,at_features,ap,va_mask)
+        fuse3 =  self.global_audio_fusion(vt_features,at_features,ap,va_mask)
+        fuse = self.down_sample(fuse1,fuse2,fuse3,va_mask)
         av_score=self.saliency_proj_av(fuse).squeeze(-1)
 
 
         start_logits_av, end_logits_av = self.predictor_av(fuse, mask=va_mask)
         start_logits_v, end_logits_v = self.predictor_v(vt_features, mask=va_mask)
         start_logits_a, end_logits_a = self.predictor_a(at_features, mask=va_mask)
-        return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a
+        return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1)
         
     def extract_index(self, start_logits, end_logits):
         return self.predictor_v.extract_index(start_logits=start_logits, end_logits=end_logits)

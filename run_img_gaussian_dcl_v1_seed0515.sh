@@ -17,7 +17,6 @@
 #   GPU_IDX=1 bash run_img_gaussian_dcl_v1_seed0515.sh
 #   EPOCHS=1 BATCH_SIZE=2 bash run_img_gaussian_dcl_v1_seed0515.sh
 #   SEED=0515 bash run_img_gaussian_dcl_v1_seed0515.sh
-#   USE_QAVI=0 bash run_img_gaussian_dcl_v1_seed0515.sh  # original fusion path
 
 # Deliberately do NOT enable `set -e`: failed experiments must not
 # prevent the remaining experiments from being attempted.
@@ -32,12 +31,6 @@ EPOCHS="${EPOCHS:-100}"
 BATCH_SIZE="${BATCH_SIZE:-16}"
 INIT_LR="${INIT_LR:-0.0005}"
 SAVE_DIR="${SAVE_DIR:-datasets}"
-USE_QAVI="${USE_QAVI:-1}"
-
-if [[ "$USE_QAVI" != "0" && "$USE_QAVI" != "1" ]]; then
-    echo "[ERROR] USE_QAVI must be 0 or 1; received: $USE_QAVI" >&2
-    exit 2
-fi
 
 # ============================================================
 # Gaussian-DCL type; per-feature weights and sigmas are specified per run below.
@@ -209,7 +202,6 @@ echo "GPU index    : $GPU_IDX"
 echo "Epochs       : $EPOCHS"
 echo "Batch size   : $BATCH_SIZE"
 echo "Learning rate: $INIT_LR"
-echo "QAVI enabled : $USE_QAVI"
 echo "CDL type     : $CDL_TYPE"
 echo "CDL hyperparameters: feature-specific (see each experiment log)"
 echo "Random seed  : $SEED_LABEL (integer passed to Python: $SEED_VALUE)"
@@ -274,7 +266,6 @@ run_experiment() {
         --w_cdl "$w_cdl" \
         --cdl_type "$CDL_TYPE" \
         --gaussian_sigma "$gaussian_sigma" \
-        --use_qavi "$USE_QAVI" \
         2>&1 | tee "$log_file"; then
         status="SUCCESS"
         echo "[$(date '+%F %T')] FINISH $experiment"

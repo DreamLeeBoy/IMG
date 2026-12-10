@@ -30,8 +30,6 @@ parser.add_argument('--cdl_type', choices=('uniform', 'gaussian'), default='gaus
                     help='CDL target construction: gaussian (default) or uniform')
 parser.add_argument('--gaussian_sigma', type=float, default=None,
                     help='fixed global Gaussian bandwidth; required when gaussian CDL is enabled')
-parser.add_argument('--use_qavi', type=int, choices=(0, 1), default=1,
-                    help='enable Query-conditioned Audio-Visual Interaction (1=on, 0=off)')
 parser.add_argument('--test_path', type=str, default=None, help='the path of the trained model when testing')
 parser.add_argument("--save_predictions",type=str,default=None,help='the path to save predictions')
 
@@ -217,7 +215,6 @@ model_dir = os.path.join(home_dir, "model")
 if configs.mode.lower() == 'train':
     if not os.path.exists(model_dir):
         os.makedirs(model_dir)
-    print('[QAVI CONFIG] use_qavi={}'.format(configs.use_qavi), flush=True)
     eval_period = num_train_batches // 2
     save_json(vars(configs), os.path.join(model_dir, 'configs.json'), sort_keys=True, save_pretty=True)
     # build model
@@ -293,18 +290,7 @@ if configs.mode.lower() == 'train':
             sum_av_loss+=loc_loss_av.mean().item()
 
    
-            if configs.use_qavi:
-                # QAVI has no global audio-importance predictor. Keep the
-                # audio auxiliary branch supervised for every training sample.
-                boola = torch.ones_like(loc_loss_a)
-                labela = boola
-                ga_loss = loc_loss_a.new_zeros(())
-            else:
-                # Original IMG importance-aware sample selection.
-                ga_loss,labela,boola = model.compute_ga_loss(
-                    loc_loss_a.detach(), loc_loss_v.detach(), param_a,
-                    configs.our_loss_th, configs.tmp
-                )
+            ga_loss,labela,boola = model.compute_ga_loss(loc_loss_a.detach(),loc_loss_v.detach(),param_a,configs.our_loss_th,configs.tmp)
 
             valid=torch.sum(boola)
 
@@ -314,8 +300,7 @@ if configs.mode.lower() == 'train':
 
             # CDL is applied to every valid temporal class (excluding the GT index).
             # The target construction is selected by --cdl_type. Padded positions
-            # are excluded; QAVI supervises the audio branch on all samples, while
-            # the original path retains IMG's importance-aware boola weighting.
+            # are excluded; Audio retains IMG's original importance-aware boola weighting.
             if configs.w_cdl > 0.0:
                 cdl_loss_av = (
                     cdl_loss_fn(start_logits_av, s_labels, video_mask)
@@ -385,16 +370,9 @@ elif configs.mode.lower() == 'test':
     if not os.path.exists(model_dir):
         raise ValueError('No pre-trained weights exist')
     pre_configs = load_json(os.path.join(model_dir, "configs.json"))
-    # Checkpoints created before QAVI have no use_qavi key and must retain
-    # the original architecture for strict state-dict compatibility.
-    pre_configs.setdefault("use_qavi", 0)
     parser.set_defaults(**pre_configs)
     configs = parser.parse_args()
-    print('[QAVI CONFIG] use_qavi={} (checkpoint config)'.format(configs.use_qavi), flush=True)
-    if text_features is None:
-        model = IMGNet(configs=configs, word_vectors=dataset['word_vector']).to(device)
-    else:
-        model = IMGNet4VLM(configs=configs, word_vectors=dataset['word_vector']).to(device)
+    model = IMGNet(configs=configs, word_vectors=dataset['word_vector']).to(device)
     filename=get_last_checkpoint(model_dir)
     model.load_state_dict(torch.load(filename,map_location=device),strict=True)
     model.eval()
