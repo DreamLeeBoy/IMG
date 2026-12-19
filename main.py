@@ -49,6 +49,11 @@ parser.add_argument("--char_dim", type=int, default=50, help="character dimensio
 parser.add_argument("--dim", type=int, default=128, help="hidden size")
 parser.add_argument("--num_heads", type=int, default=8, help="number of heads")
 parser.add_argument("--drop_rate", type=float, default=0.2, help="dropout rate")
+parser.add_argument('--local_fusion_mode', choices=('temporal', 'masked_temporal', 'ego'),
+                    default='temporal',
+                    help='original local fusion, mask-only control, or masked Ego-style content fusion')
+parser.add_argument('--ego_alpha', type=int, default=12,
+                    help='positive rank-window multiplier for Ego: alpha * floor(ln(valid_length))')
 # training/evaluation parameters
 parser.add_argument('--visual_features', type=str, default='i3d', help='For visual features [i3d|clip+sf|iv2]')
 
@@ -78,6 +83,8 @@ parser.add_argument('--kl_lamb', type=float, default=10, help='KD lamb')
 parser.add_argument('--slot_layers', type=int, default=3, help='slotAtt layers')
 parser.add_argument('--max_n', type=int, default=2, help='saliency num')
 configs = parser.parse_args()
+if configs.ego_alpha < 1:
+    parser.error('--ego_alpha must be a positive integer')
 if configs.w_cdl < 0.0:
     parser.error('--w_cdl must be non-negative')
 if configs.cdl_type == 'gaussian' and configs.w_cdl > 0.0:

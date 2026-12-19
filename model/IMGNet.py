@@ -68,7 +68,10 @@ class IMGNet(nn.Module):
         self.cq_concata = VideoTextConcatenate(dim=configs.dim)
         self.PPmodule= ParameterPredictor(dim=configs.dim)
 
-        self.local_audio_fusion = LocalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
+        self.local_audio_fusion = LocalAudioFusion(
+            dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate,
+            mode=getattr(configs, 'local_fusion_mode', 'temporal'),
+            ego_alpha=getattr(configs, 'ego_alpha', 12))
         self.event_audio_fusion = EventAudioFusion(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
         self.global_audio_fusion = GlobalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
         self.saliency_proj_v=nn.Linear(configs.dim,1)
@@ -238,7 +241,10 @@ class IMGNet4VLM(nn.Module):
         self.cq_concata = VideoTextConcatenate(dim=configs.dim)
         self.PPmodule= ParameterPredictor(dim=configs.dim)
 
-        self.local_audio_fusion = LocalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
+        self.local_audio_fusion = LocalAudioFusion(
+            dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate,
+            mode=getattr(configs, 'local_fusion_mode', 'temporal'),
+            ego_alpha=getattr(configs, 'ego_alpha', 12))
         self.event_audio_fusion = EventAudioFusion(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
         self.global_audio_fusion = GlobalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
         self.saliency_proj_v=nn.Linear(configs.dim,1)

@@ -4,6 +4,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from model.content_similarity import ContentSimilarityConv1D
 from torch.autograd import Variable
 
 from tqdm import tqdm
@@ -979,35 +980,65 @@ class ConditionedPredictor(nn.Module):
         return KD_loss
 
 class LocalAudioFusion(nn.Module):
-    def __init__(self, dim,num_heads,  drop_rate=0.0):
-        super(LocalAudioFusion, self).__init__()  
-        self.conv_blocka = nn.ModuleList([nn.Conv1d(in_channels=dim, out_channels=dim, kernel_size=i, groups=dim,padding=i//2, bias=True) for i in range(1,7,2)])
-        self.conv_blockv = nn.ModuleList([nn.Conv1d(in_channels=dim, out_channels=dim, kernel_size=i, groups=dim,padding=i//2, bias=True) for i in range(1,7,2)])
-        
-        self.downsamplea=DownSample(in_dim =dim*3,out_dim=dim,drop_rate=drop_rate)
-        self.downsamplev=DownSample(in_dim =dim*3,out_dim=dim,drop_rate=drop_rate)
+    """Multi-scale temporal fusion with an optional Ego-style content branch."""
 
-        # self.cross_transformer_a =  CrossMultiHeadAttentionBlock(dim=dim, num_heads=num_heads, drop_rate=drop_rate)
-        # self.cross_transformer_v =  CrossMultiHeadAttentionBlock(dim=dim, num_heads=num_heads, drop_rate=drop_rate)
+    def __init__(self, dim, num_heads, drop_rate=0.0, mode='temporal', ego_alpha=12):
+        super(LocalAudioFusion, self).__init__()
+        if mode not in ('temporal', 'masked_temporal', 'ego'):
+            raise ValueError("unknown LocalAudioFusion mode: {}".format(mode))
+        self.mode = mode
+        self.conv_blocka = nn.ModuleList([
+            nn.Conv1d(dim, dim, kernel_size=i, groups=dim, padding=i // 2, bias=True)
+            for i in (1, 3, 5)
+        ])
+        self.conv_blockv = nn.ModuleList([
+            nn.Conv1d(dim, dim, kernel_size=i, groups=dim, padding=i // 2, bias=True)
+            for i in (1, 3, 5)
+        ])
+        self.downsamplea = DownSample(in_dim=dim * 3, out_dim=dim, drop_rate=drop_rate)
+        self.downsamplev = DownSample(in_dim=dim * 3, out_dim=dim, drop_rate=drop_rate)
+        self.fusion = ParameterFusion(dim=dim)
 
-        self.fusion= ParameterFusion(dim=dim)
+        # Only Ego mode creates additional parameters; old checkpoints
+        # retain exactly the original state dict in temporal mode.
+        if mode == 'ego':
+            self.contenta = ContentSimilarityConv1D(dim, alpha=ego_alpha)
+            self.contentv = ContentSimilarityConv1D(dim, alpha=ego_alpha)
+            # Small nonzero residual scales allow both branches to receive
+            # gradients immediately, while retaining a strong local path.
+            self.gamma_a = nn.Parameter(torch.tensor(0.1))
+            self.gamma_v = nn.Parameter(torch.tensor(0.1))
 
-    def forward(self, v,a,ap,va_mask):
-        la = a.transpose(1, 2)
-        la = [F.relu(conv_block(la)) for conv_block in self.conv_blocka]
-        la = torch.cat(la,1)
-        la = la.transpose(1, 2)
-        la = self.downsamplea(la)
+    @staticmethod
+    def _temporal(x, conv_blocks, downsample):
+        x = x.transpose(1, 2)
+        x = torch.cat([F.relu(conv(x)) for conv in conv_blocks], dim=1)
+        return downsample(x.transpose(1, 2))
 
-        lv = v.transpose(1, 2)
-        lv = [F.relu(conv_block(lv)) for conv_block in self.conv_blockv]
-        lv = torch.cat(lv,1)
-        lv = lv.transpose(1, 2)
-        lv = self.downsamplev(lv)
+    def forward(self, v, a, ap, va_mask):
+        # Exact legacy path for baseline reproduction and old checkpoints.
+        if self.mode == 'temporal':
+            la = self._temporal(a, self.conv_blocka, self.downsamplea)
+            lv = self._temporal(v, self.conv_blockv, self.downsamplev)
+            return self.fusion(lv, la, ap, va_mask)
 
-        av = self.fusion(lv,la,ap,va_mask)
+        # Prevent padding from leaking into the valid temporal neighborhood.
+        # masked_temporal isolates this correction in ablations.
+        mask = va_mask.to(device=v.device, dtype=torch.bool).unsqueeze(-1)
+        a = a.masked_fill(~mask, 0.0)
+        v = v.masked_fill(~mask, 0.0)
+        la = self._temporal(a, self.conv_blocka, self.downsamplea)
+        lv = self._temporal(v, self.conv_blockv, self.downsamplev)
+        if self.mode == 'ego':
+            la = la + self.gamma_a * self.contenta(a, va_mask)
+            lv = lv + self.gamma_v * self.contentv(v, va_mask)
 
-        return av
+        # ParameterFusion uses LayerNorm with affine bias; zero padding
+        # after fusion as well, not just before the convolutions.
+        av = self.fusion(lv, la, ap, va_mask)
+        return av.masked_fill(~mask, 0.0)
+
+
 class EventAudioFusion(nn.Module):
     def __init__(self, dim,num_heads,event_num,slot_layers,  drop_rate=0.0):
         super(EventAudioFusion, self).__init__()  
