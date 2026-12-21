@@ -68,7 +68,25 @@ parser.add_argument('--sa_lamb', type=float, default=0.5, help='saliency lamb')
 parser.add_argument('--kl_lamb', type=float, default=10, help='KD lamb')
 parser.add_argument('--slot_layers', type=int, default=3, help='slotAtt layers')
 parser.add_argument('--max_n', type=int, default=2, help='saliency num')
+# CDDS-inspired cross-modal semantic alignment (opt-in; original IMG is unchanged).
+parser.add_argument('--cmsa', action='store_true', help='enable IMG-CMSA')
+parser.add_argument('--cmsa_weight', type=float, default=0.1, help='auxiliary CMSA loss multiplier')
+parser.add_argument('--cmsa_semantic_weight', type=float, default=1.0)
+parser.add_argument('--cmsa_modal_weight', type=float, default=0.1)
+parser.add_argument('--cmsa_recon_weight', type=float, default=1.0)
+parser.add_argument('--cmsa_cross_weight', type=float, default=0.5)
+parser.add_argument('--cmsa_noise_std', type=float, default=0.05)
+parser.add_argument('--cmsa_noise_samples', type=int, default=2)
+parser.add_argument('--cmsa_neighbors', type=int, default=8)
+parser.add_argument('--cmsa_threshold', type=float, default=0.5)
+parser.add_argument('--cmsa_temperature', type=float, default=0.1)
+parser.add_argument('--cmsa_warm_epochs', type=int, default=5)
 configs = parser.parse_args()
+if configs.cmsa:
+    if configs.cmsa_weight < 0 or configs.cmsa_warm_epochs < 0:
+        parser.error('CMSA weight and warm-up epochs must be nonnegative')
+    if configs.model_name == 'IMG':
+        configs.model_name = 'IMG-CMSA'
 
 if configs.task == 'charades' or configs.task == 'charadesAM':
     # I3D visual features
@@ -200,7 +218,7 @@ if configs.mode.lower() == 'train':
             global_step += 1
             
             
-            _ , vfeats, vfeat_lens, afeats,tfeats, tfeat_lens,  word_ids, char_ids, s_labels, e_labels,h_labels,pos,neg = data
+            records, vfeats, vfeat_lens, afeats,tfeats, tfeat_lens,  word_ids, char_ids, s_labels, e_labels,h_labels,pos,neg = data
             # prepare features
             vfeats, vfeat_lens = vfeats.to(device), vfeat_lens.to(device)
             afeats= afeats.to(device)
@@ -215,11 +233,13 @@ if configs.mode.lower() == 'train':
             if tfeats!=None:
                 tfeats, tfeat_lens = tfeats.to(device), tfeat_lens.to(device)
                 text_mask = convert_length_to_mask(tfeat_lens).to(device)
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a = \
-                    model(vfeats, video_mask, afeats,tfeats, text_mask,p_warm)
+                outputs = model(vfeats, video_mask, afeats, tfeats, text_mask, p_warm,
+                                return_cmsa=configs.cmsa and configs.cmsa_weight > 0)
             else:
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a = \
-                    model(word_ids, char_ids, vfeats, video_mask, afeats, query_mask,p_warm)
+                outputs = model(word_ids, char_ids, vfeats, video_mask, afeats, query_mask, p_warm,
+                                return_cmsa=configs.cmsa and configs.cmsa_weight > 0)
+            (start_logits_av, end_logits_av, start_logits_v, end_logits_v,
+             start_logits_a, end_logits_a, v_score, a_score, av_score, param_a) = outputs[:10]
 
             loc_loss_av = model.compute_loss(start_logits_av, end_logits_av, s_labels, e_labels)
             loc_loss_v = model.compute_loss(start_logits_v, end_logits_v, s_labels, e_labels)
@@ -252,6 +272,20 @@ if configs.mode.lower() == 'train':
             total_loss += configs.sa_lamb * (torch.sum(boola*as_loss)+avs_loss.sum()+vs_loss.sum())  # saliency loss
             total_loss += configs.kl_lamb * warm *(torch.sum(boola*kl_loss1)/(valid+1e-6)+kl_loss2.mean()) # kl loss
             total_loss += configs.ia_lamb * ga_loss             # Importantn-Aware Module loss 
+            if configs.cmsa and configs.cmsa_weight > 0:
+                # Use training moment labels and the ORIGINAL IMG audio reliability
+                # decision. Do not propagate gradients through that decision.
+                groups = {}
+                video_groups = torch.tensor(
+                    [groups.setdefault(record['vid'], len(groups)) for record in records],
+                    device=device, dtype=torch.long)
+                cmsa_losses = model.cmsa.auxiliary_loss(
+                    outputs[10], h_labels.bool() & video_mask.bool(), boola, video_groups)
+                cmsa_ramp = min(1.0, (epoch + 1) / max(1, configs.cmsa_warm_epochs))
+                total_loss = total_loss + configs.cmsa_weight * cmsa_ramp * cmsa_losses['total']
+                if global_step % max(1, configs.period) == 0:
+                    for name, value in cmsa_losses.items():
+                        tb_writer.add_scalar('cmsa/' + name, value.detach().item(), global_step)
             optimizer.zero_grad()
             total_loss.backward()
             sum_ga_loss=sum_ga_loss+ga_loss.item()
@@ -298,7 +332,8 @@ elif configs.mode.lower() == 'test':
     pre_configs = load_json(os.path.join(model_dir, "configs.json"))
     parser.set_defaults(**pre_configs)
     configs = parser.parse_args()
-    model = IMGNet(configs=configs, word_vectors=dataset['word_vector']).to(device)
+    model_cls = IMGNet if text_features is None else IMGNet4VLM
+    model = model_cls(configs=configs, word_vectors=dataset['word_vector']).to(device)
     filename=get_last_checkpoint(model_dir)
     model.load_state_dict(torch.load(filename,map_location=device),strict=True)
     model.eval()
@@ -308,3 +343,4 @@ elif configs.mode.lower() == 'test':
     print("\x1b[1;31m" + "Rank@1, IoU=0.5:\t{:.2f}".format(r1i5) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "Rank@1, IoU=0.7:\t{:.2f}".format(r1i7) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "{}:\t{:.2f}".format("mean IoU".ljust(15), mi) + "\x1b[0m", flush=True)
+

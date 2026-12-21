@@ -117,6 +117,15 @@ Change the config `model_name` in `main.py` to the model_name of `your checkpoin
 
 
 
+## IMG-CMSA (experimental)
+
+This branch includes an opt-in CDDS-inspired semantic alignment module for video moment retrieval.
+See [IMG-CMSA design, commands, parameters and tests](md/IMG-CMSA.md).
+
+```bash
+python main.py --task charades --visual_features i3d --mode train --gpu_idx 0 --cmsa --model_name IMG-CMSA
+```
+
 ## Acknowledgement
 
 We follow the repo [ADPN](https://github.com/hlchen23/ADPN-MM) and [VSLNet](https://github.com/26hzhang/VSLNet) for the code-running framework to quickly implement our work. We appreciate these great jobs.
@@ -136,5 +145,6 @@ If you find IMG useful for your project or research, welcome to 🌟 this repo a
   year={2025}
 }
 ```
+
 
 

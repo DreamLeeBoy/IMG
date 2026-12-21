@@ -4,6 +4,7 @@ import torch.nn.functional as F
 from model.layers import CrossMultiHeadAttentionBlock, DownSample,Embedding, ParameterPredictor,VisualProjection,CQAttention,MultiScaleFusion,ConvBlockEncoder,HighLightLayer, \
     ConditionedPredictor,PositionalEmbedding, WeightedPool,FeatureEncoder, LocalAudioFusion,EventAudioFusion,GlobalAudioFusion,Encoder, \
             FusionLayerAV, SequentialQueryAttention, PositionalEncoding, VideoTextConcatenate,MultiHeadAttentionBlock
+from model.cmsa import CMSA
 from transformers import AdamW, get_linear_schedule_with_warmup
 import random
 from IPython import embed
@@ -77,6 +78,8 @@ class IMGNet(nn.Module):
         self.down_sample = MultiScaleFusion(dim=configs.dim,layers=configs.layers,drop_rate=configs.drop_rate)
         
         self.init_parameters()
+        # Initialize after baseline layers so switching CMSA off preserves IMG.
+        self.cmsa = CMSA(configs) if getattr(configs, 'cmsa', False) else None
 
     def init_parameters(self):
         def init_weights(m):
@@ -88,7 +91,7 @@ class IMGNet(nn.Module):
                 m.reset_parameters()
         self.apply(init_weights)
 
-    def forward(self, word_ids, char_ids, video_features, va_mask, audio_features,q_mask,p_warm):
+    def forward(self, word_ids, char_ids, video_features, va_mask, audio_features,q_mask,p_warm, return_cmsa=False):
         #ENC
         video_features = self.video_affine(video_features)
         audio_features = self.audio_affine(audio_features)
@@ -105,6 +108,12 @@ class IMGNet(nn.Module):
 
         video_features = self.transformerv(video_features,va_mask)
         audio_features = self.transformera(audio_features,va_mask)
+        # Align unimodal streams before original query interaction/fusion.
+        cmsa_state = None
+        if self.cmsa is not None:
+            video_features, audio_features, queryv_features, querya_features, cmsa_state = self.cmsa(
+                video_features, audio_features, queryv_features, querya_features,
+                va_mask, q_mask, return_state=return_cmsa)
         video_features,_ = self.cross_transformerv(video_features,queryv_features,va_mask.unsqueeze(1),q_mask.unsqueeze(1))
         audio_features,_ = self.cross_transformera(audio_features,querya_features,va_mask.unsqueeze(1),q_mask.unsqueeze(1))
 
@@ -131,7 +140,10 @@ class IMGNet(nn.Module):
         start_logits_av, end_logits_av = self.predictor_av(fuse, mask=va_mask)
         start_logits_v, end_logits_v = self.predictor_v(vt_features, mask=va_mask)
         start_logits_a, end_logits_a = self.predictor_a(at_features, mask=va_mask)
-        return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1)
+        outputs = (start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,
+                   v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1))
+        # Evaluation and legacy callers keep the original 10-result interface.
+        return outputs + (cmsa_state,) if return_cmsa else outputs
         
     def extract_index(self, start_logits, end_logits):
         return self.predictor_v.extract_index(start_logits=start_logits, end_logits=end_logits)
@@ -247,6 +259,8 @@ class IMGNet4VLM(nn.Module):
         self.down_sample = MultiScaleFusion(dim=configs.dim,layers=configs.layers,drop_rate=configs.drop_rate)
         
         self.init_parameters()
+        # Initialize after baseline layers so switching CMSA off preserves IMG.
+        self.cmsa = CMSA(configs) if getattr(configs, 'cmsa', False) else None
 
     def init_parameters(self):
         def init_weights(m):
@@ -258,7 +272,7 @@ class IMGNet4VLM(nn.Module):
                 m.reset_parameters()
         self.apply(init_weights)
 
-    def forward(self, video_features, va_mask, audio_features,text_features,q_mask,p_warm):
+    def forward(self, video_features, va_mask, audio_features,text_features,q_mask,p_warm, return_cmsa=False):
         #ENC
         video_features = self.video_affine(video_features)
         audio_features = self.audio_affine(audio_features)
@@ -275,6 +289,12 @@ class IMGNet4VLM(nn.Module):
 
         video_features = self.transformerv(video_features,va_mask)
         audio_features = self.transformera(audio_features,va_mask)
+        # Align unimodal streams before original query interaction/fusion.
+        cmsa_state = None
+        if self.cmsa is not None:
+            video_features, audio_features, queryv_features, querya_features, cmsa_state = self.cmsa(
+                video_features, audio_features, queryv_features, querya_features,
+                va_mask, q_mask, return_state=return_cmsa)
         video_features,_ = self.cross_transformerv(video_features,queryv_features,va_mask.unsqueeze(1),q_mask.unsqueeze(1))
         audio_features,_ = self.cross_transformera(audio_features,querya_features,va_mask.unsqueeze(1),q_mask.unsqueeze(1))
 
@@ -301,7 +321,10 @@ class IMGNet4VLM(nn.Module):
         start_logits_av, end_logits_av = self.predictor_av(fuse, mask=va_mask)
         start_logits_v, end_logits_v = self.predictor_v(vt_features, mask=va_mask)
         start_logits_a, end_logits_a = self.predictor_a(at_features, mask=va_mask)
-        return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1)
+        outputs = (start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,
+                   v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1))
+        # Evaluation and legacy callers keep the original 10-result interface.
+        return outputs + (cmsa_state,) if return_cmsa else outputs
         
     def extract_index(self, start_logits, end_logits):
         return self.predictor_v.extract_index(start_logits=start_logits, end_logits=end_logits)
