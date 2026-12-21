@@ -759,7 +759,8 @@ class CQAttention(nn.Module):
         score_t = nn.Softmax(dim=1)(mask_logits(score, c_mask.unsqueeze(2)))
         score_t = score_t.transpose(1, 2)
         c2q = torch.matmul(score_, query)
-        q2c = torch.matmul(torch.matmul(score_, score_t), context)
+      #计算优化
+        q2c = torch.matmul(score_,torch.matmul(score_t, context))
         output = torch.cat([context, c2q, torch.mul(context, c2q), torch.mul(context, q2c)], dim=2)
         output = self.cqa_linear(output)
         return output
