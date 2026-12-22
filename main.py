@@ -54,7 +54,7 @@ parser.add_argument("--clip_norm", type=float, default=1.0, help="gradient clip 
 parser.add_argument("--warmup_proportion", type=float, default=0.0, help="warmup proportion")
 parser.add_argument("--period", type=int, default=100, help="training loss print period")
 parser.add_argument('--model_dir', type=str, default='ckpt', help='path to save trained model weights')
-parser.add_argument('--model_name', type=str, default='IMG', help='model name')
+parser.add_argument('--model_name', type=str, default=None, help='model name (default: IMG-CDDS or IMG with --no_cdds)')
 parser.add_argument('--suffix', type=str, default=None, help='set to the last `_xxx` in ckpt repo to eval results')
 parser.add_argument('--constractive', type=bool, default=False, help='consloss')
 parser.add_argument('--cons_lamb', type=float, default=1, help='consloss')
@@ -68,7 +68,28 @@ parser.add_argument('--sa_lamb', type=float, default=0.5, help='saliency lamb')
 parser.add_argument('--kl_lamb', type=float, default=10, help='KD lamb')
 parser.add_argument('--slot_layers', type=int, default=3, help='slotAtt layers')
 parser.add_argument('--max_n', type=int, default=2, help='saliency num')
+# CDDS ablations and auxiliary losses (original IMG is available with --no_cdds).
+parser.add_argument('--no_cdds', dest='use_cdds', action='store_false')
+parser.add_argument('--use_cdds', dest='use_cdds', action='store_true')
+parser.add_argument('--cdds_no_moment_mask', dest='cdds_moment_mask', action='store_false')
+parser.add_argument('--cdds_no_audio_weight', dest='cdds_audio_weight', action='store_false')
+parser.add_argument('--cdds_no_recovery', dest='cdds_recovery', action='store_false')
+parser.set_defaults(use_cdds=True, cdds_moment_mask=True, cdds_audio_weight=True,
+                    cdds_recovery=True)
+parser.add_argument('--cdds_align_weight', type=float, default=0.1)
+parser.add_argument('--cdds_modal_weight', type=float, default=0.05)
+parser.add_argument('--cdds_intra_modal_weight', type=float, default=0.01)
+parser.add_argument('--cdds_rec_weight', type=float, default=0.1)
+parser.add_argument('--cdds_xrec_weight', type=float, default=0.05)
+parser.add_argument('--cdds_sep_weight', type=float, default=0.01)
+parser.add_argument('--cdds_warmup_epochs', type=int, default=5)
+parser.add_argument('--cdds_topk', type=int, default=8)
+parser.add_argument('--cdds_temperature', type=float, default=0.1)
+parser.add_argument('--cdds_noise_std', type=float, default=0.05)
+parser.add_argument('--cdds_noise_samples', type=int, default=2)
 configs = parser.parse_args()
+if configs.model_name is None:
+    configs.model_name = "IMG-CDDS" if configs.use_cdds else "IMG"
 
 if configs.task == 'charades' or configs.task == 'charadesAM':
     # I3D visual features
@@ -171,7 +192,7 @@ if configs.mode.lower() == 'train':
     eval_period = num_train_batches // 2
     save_json(vars(configs), os.path.join(model_dir, 'configs.json'), sort_keys=True, save_pretty=True)
     # build model
-    if text_features==None:
+    if text_features is None:
         model = IMGNet(configs=configs, word_vectors=dataset['word_vector']).to(device)
     else:
         model = IMGNet4VLM(configs=configs, word_vectors=dataset['word_vector']).to(device)
@@ -212,14 +233,16 @@ if configs.mode.lower() == 'train':
             query_mask = (torch.zeros_like(word_ids) != word_ids).float().to(device)
             video_mask = convert_length_to_mask(vfeat_lens).to(device)
             # compute logits
-            if tfeats!=None:
+            if tfeats is not None:
                 tfeats, tfeat_lens = tfeats.to(device), tfeat_lens.to(device)
                 text_mask = convert_length_to_mask(tfeat_lens).to(device)
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a = \
-                    model(vfeats, video_mask, afeats,tfeats, text_mask,p_warm)
+                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a,cdds_aux = \
+                    model(vfeats, video_mask, afeats,tfeats, text_mask,p_warm, return_aux=True)
+                cdds_q_mask = text_mask
             else:
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a = \
-                    model(word_ids, char_ids, vfeats, video_mask, afeats, query_mask,p_warm)
+                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a,cdds_aux = \
+                    model(word_ids, char_ids, vfeats, video_mask, afeats, query_mask,p_warm, return_aux=True)
+                cdds_q_mask = query_mask
 
             loc_loss_av = model.compute_loss(start_logits_av, end_logits_av, s_labels, e_labels)
             loc_loss_v = model.compute_loss(start_logits_v, end_logits_v, s_labels, e_labels)
@@ -252,6 +275,27 @@ if configs.mode.lower() == 'train':
             total_loss += configs.sa_lamb * (torch.sum(boola*as_loss)+avs_loss.sum()+vs_loss.sum())  # saliency loss
             total_loss += configs.kl_lamb * warm *(torch.sum(boola*kl_loss1)/(valid+1e-6)+kl_loss2.mean()) # kl loss
             total_loss += configs.ia_lamb * ga_loss             # Importantn-Aware Module loss 
+            if cdds_aux is not None:
+                cdds_losses = model.cdds.compute_losses(
+                    cdds_aux, video_mask, cdds_q_mask, s_labels, e_labels, boola,
+                    sample_alignment=(configs.cdds_align_weight != 0 or
+                                      configs.cdds_xrec_weight != 0)
+                )
+                align = cdds_losses["vt"] + cdds_losses["audio_fraction"] * cdds_losses["at"]
+                cdds_loss = (
+                    configs.cdds_align_weight * align
+                    + configs.cdds_modal_weight * cdds_losses["text_modal"]
+                    + configs.cdds_intra_modal_weight * cdds_losses["within_modal"]
+                    + configs.cdds_rec_weight * cdds_losses["reconstruction"]
+                    + configs.cdds_xrec_weight * cdds_losses["x_reconstruction"]
+                    + configs.cdds_sep_weight * cdds_losses["separation"]
+                )
+                cdds_warm = min(1.0, (epoch + 1) / max(1, configs.cdds_warmup_epochs))
+                total_loss = total_loss + cdds_warm * cdds_loss
+                if global_step % max(1, configs.period) == 0:
+                    for name, value in cdds_losses.items():
+                        tb_writer.add_scalar("cdds/" + name, value.detach().item(), global_step)
+                    tb_writer.add_scalar("cdds/total", cdds_loss.detach().item(), global_step)
             optimizer.zero_grad()
             total_loss.backward()
             sum_ga_loss=sum_ga_loss+ga_loss.item()
@@ -296,9 +340,15 @@ elif configs.mode.lower() == 'test':
     if not os.path.exists(model_dir):
         raise ValueError('No pre-trained weights exist')
     pre_configs = load_json(os.path.join(model_dir, "configs.json"))
+    # Old IMG checkpoints predate CDDS; keep the original architecture.
+    pre_configs.setdefault("use_cdds", False)
+    pre_configs.setdefault("model_name", configs.model_name)
     parser.set_defaults(**pre_configs)
     configs = parser.parse_args()
-    model = IMGNet(configs=configs, word_vectors=dataset['word_vector']).to(device)
+    if text_features is None:
+        model = IMGNet(configs=configs, word_vectors=dataset['word_vector']).to(device)
+    else:
+        model = IMGNet4VLM(configs=configs, word_vectors=dataset['word_vector']).to(device)
     filename=get_last_checkpoint(model_dir)
     model.load_state_dict(torch.load(filename,map_location=device),strict=True)
     model.eval()

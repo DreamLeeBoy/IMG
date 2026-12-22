@@ -4,6 +4,7 @@ import torch.nn.functional as F
 from model.layers import CrossMultiHeadAttentionBlock, DownSample,Embedding, ParameterPredictor,VisualProjection,CQAttention,MultiScaleFusion,ConvBlockEncoder,HighLightLayer, \
     ConditionedPredictor,PositionalEmbedding, WeightedPool,FeatureEncoder, LocalAudioFusion,EventAudioFusion,GlobalAudioFusion,Encoder, \
             FusionLayerAV, SequentialQueryAttention, PositionalEncoding, VideoTextConcatenate,MultiHeadAttentionBlock
+from model.cdds import MomentCDDS
 from transformers import AdamW, get_linear_schedule_with_warmup
 import random
 from IPython import embed
@@ -27,6 +28,42 @@ def get_mean_feature(feature,mask):
     for i in range(feature.shape[0]):
         mean_feature[i]=torch.mean(feature[i][:int(length[i])],dim=0)
     return mean_feature
+
+def vt_at_interact(model, video_features, audio_features, queryv_features,
+                   querya_features, va_mask, q_mask):
+    """Shared VT/AT path for IMGNet and IMGNet4VLM."""
+    video_features = model.feature_encoderv(video_features, mask=va_mask)
+    queryv_features = model.feature_encoderv(queryv_features, mask=q_mask)
+    audio_features = model.feature_encodera(audio_features, mask=va_mask)
+    querya_features = model.feature_encodera(querya_features, mask=q_mask)
+    video_features = model.transformerv(video_features, va_mask)
+    audio_features = model.transformera(audio_features, va_mask)
+
+    # CDDS: all four streams are contextualized, but not yet cross-modal.
+    aux = None
+    if model.cdds is not None:
+        aux = model.cdds(video_features, audio_features, queryv_features,
+                         querya_features, va_mask, q_mask)
+        video_features, audio_features = aux["v"][1], aux["a"][1]
+        queryv_features, querya_features = aux["tv"][1], aux["ta"][1]
+
+    video_features, _ = model.cross_transformerv(
+        video_features, queryv_features, va_mask.unsqueeze(1), q_mask.unsqueeze(1)
+    )
+    audio_features, _ = model.cross_transformera(
+        audio_features, querya_features, va_mask.unsqueeze(1), q_mask.unsqueeze(1)
+    )
+    vt_features = model.cq_attentionv(video_features, queryv_features, va_mask, q_mask)
+    vt_features = model.cq_concatv(vt_features, queryv_features, q_mask)
+    at_features = model.cq_attentiona(audio_features, querya_features, va_mask, q_mask)
+    at_features = model.cq_concata(at_features, querya_features, q_mask)
+
+    # Private information is reintroduced only after semantic interaction.
+    if aux is not None:
+        vt_features = model.cdds.recover(vt_features, aux["v"][2], "v", va_mask)
+        at_features = model.cdds.recover(at_features, aux["a"][2], "a", va_mask)
+    return vt_features, at_features, aux
+
 
 class IMGNet(nn.Module):
     def __init__(self, configs, word_vectors):
@@ -76,6 +113,7 @@ class IMGNet(nn.Module):
         self.saliency_proj_av=nn.Linear(configs.dim,1)
         self.down_sample = MultiScaleFusion(dim=configs.dim,layers=configs.layers,drop_rate=configs.drop_rate)
         
+        self.cdds = MomentCDDS(configs) if getattr(configs, "use_cdds", True) else None
         self.init_parameters()
 
     def init_parameters(self):
@@ -88,33 +126,18 @@ class IMGNet(nn.Module):
                 m.reset_parameters()
         self.apply(init_weights)
 
-    def forward(self, word_ids, char_ids, video_features, va_mask, audio_features,q_mask,p_warm):
+    def forward(self, word_ids, char_ids, video_features, va_mask, audio_features,q_mask,p_warm,return_aux=False):
         #ENC
         video_features = self.video_affine(video_features)
         audio_features = self.audio_affine(audio_features)
         queryv_features = self.word_embeddingv(word_ids, char_ids)
         querya_features = self.word_embeddinga(word_ids, char_ids)
 
-        #VT AT Interact
-        video_features = self.feature_encoderv(video_features, mask=va_mask)
-        queryv_features = self.feature_encoderv(queryv_features, mask=q_mask)
-
-        audio_features = self.feature_encodera(audio_features, mask=va_mask)
-        querya_features = self.feature_encodera(querya_features, mask=q_mask)
-
-
-        video_features = self.transformerv(video_features,va_mask)
-        audio_features = self.transformera(audio_features,va_mask)
-        video_features,_ = self.cross_transformerv(video_features,queryv_features,va_mask.unsqueeze(1),q_mask.unsqueeze(1))
-        audio_features,_ = self.cross_transformera(audio_features,querya_features,va_mask.unsqueeze(1),q_mask.unsqueeze(1))
-
-
-        vt_features = self.cq_attentionv(video_features, queryv_features, va_mask, q_mask)
-        vt_features = self.cq_concatv(vt_features, queryv_features, q_mask)
-
-        at_features = self.cq_attentiona(audio_features, querya_features, va_mask, q_mask)
-        at_features = self.cq_concata(at_features, querya_features, q_mask)
-
+        # VT / AT interaction (with optional pre-cross-attention CDDS).
+        vt_features, at_features, cdds_aux = vt_at_interact(
+            self, video_features, audio_features, queryv_features,
+            querya_features, va_mask, q_mask
+        )
 
         v_score=self.saliency_proj_v(vt_features).squeeze(-1)
         a_score=self.saliency_proj_a(at_features).squeeze(-1)
@@ -131,7 +154,11 @@ class IMGNet(nn.Module):
         start_logits_av, end_logits_av = self.predictor_av(fuse, mask=va_mask)
         start_logits_v, end_logits_v = self.predictor_v(vt_features, mask=va_mask)
         start_logits_a, end_logits_a = self.predictor_a(at_features, mask=va_mask)
-        return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1)
+        outputs = (start_logits_av, end_logits_av, start_logits_v, end_logits_v,
+                   start_logits_a, end_logits_a, v_score, a_score, av_score,
+                   o_ap.squeeze(1).squeeze(-1))
+        # Keep the original ten outputs for evaluation and external callers.
+        return outputs + (cdds_aux,) if return_aux else outputs
         
     def extract_index(self, start_logits, end_logits):
         return self.predictor_v.extract_index(start_logits=start_logits, end_logits=end_logits)
@@ -246,6 +273,7 @@ class IMGNet4VLM(nn.Module):
         self.saliency_proj_av=nn.Linear(configs.dim,1)
         self.down_sample = MultiScaleFusion(dim=configs.dim,layers=configs.layers,drop_rate=configs.drop_rate)
         
+        self.cdds = MomentCDDS(configs) if getattr(configs, "use_cdds", True) else None
         self.init_parameters()
 
     def init_parameters(self):
@@ -258,33 +286,18 @@ class IMGNet4VLM(nn.Module):
                 m.reset_parameters()
         self.apply(init_weights)
 
-    def forward(self, video_features, va_mask, audio_features,text_features,q_mask,p_warm):
+    def forward(self, video_features, va_mask, audio_features,text_features,q_mask,p_warm,return_aux=False):
         #ENC
         video_features = self.video_affine(video_features)
         audio_features = self.audio_affine(audio_features)
         queryv_features = self.text_affinev(text_features)
         querya_features = self.text_affinea(text_features)
 
-        #VT AT Interact
-        video_features = self.feature_encoderv(video_features, mask=va_mask)
-        queryv_features = self.feature_encoderv(queryv_features, mask=q_mask)
-
-        audio_features = self.feature_encodera(audio_features, mask=va_mask)
-        querya_features = self.feature_encodera(querya_features, mask=q_mask)
-
-
-        video_features = self.transformerv(video_features,va_mask)
-        audio_features = self.transformera(audio_features,va_mask)
-        video_features,_ = self.cross_transformerv(video_features,queryv_features,va_mask.unsqueeze(1),q_mask.unsqueeze(1))
-        audio_features,_ = self.cross_transformera(audio_features,querya_features,va_mask.unsqueeze(1),q_mask.unsqueeze(1))
-
-
-        vt_features = self.cq_attentionv(video_features, queryv_features, va_mask, q_mask)
-        vt_features = self.cq_concatv(vt_features, queryv_features, q_mask)
-
-        at_features = self.cq_attentiona(audio_features, querya_features, va_mask, q_mask)
-        at_features = self.cq_concata(at_features, querya_features, q_mask)
-
+        # VT / AT interaction (with optional pre-cross-attention CDDS).
+        vt_features, at_features, cdds_aux = vt_at_interact(
+            self, video_features, audio_features, queryv_features,
+            querya_features, va_mask, q_mask
+        )
 
         v_score=self.saliency_proj_v(vt_features).squeeze(-1)
         a_score=self.saliency_proj_a(at_features).squeeze(-1)
@@ -301,7 +314,11 @@ class IMGNet4VLM(nn.Module):
         start_logits_av, end_logits_av = self.predictor_av(fuse, mask=va_mask)
         start_logits_v, end_logits_v = self.predictor_v(vt_features, mask=va_mask)
         start_logits_a, end_logits_a = self.predictor_a(at_features, mask=va_mask)
-        return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1)
+        outputs = (start_logits_av, end_logits_av, start_logits_v, end_logits_v,
+                   start_logits_a, end_logits_a, v_score, a_score, av_score,
+                   o_ap.squeeze(1).squeeze(-1))
+        # Keep the original ten outputs for evaluation and external callers.
+        return outputs + (cdds_aux,) if return_aux else outputs
         
     def extract_index(self, start_logits, end_logits):
         return self.predictor_v.extract_index(start_logits=start_logits, end_logits=end_logits)
