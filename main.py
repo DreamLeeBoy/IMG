@@ -54,7 +54,7 @@ parser.add_argument("--clip_norm", type=float, default=1.0, help="gradient clip 
 parser.add_argument("--warmup_proportion", type=float, default=0.0, help="warmup proportion")
 parser.add_argument("--period", type=int, default=100, help="training loss print period")
 parser.add_argument('--model_dir', type=str, default='ckpt', help='path to save trained model weights')
-parser.add_argument('--model_name', type=str, default=None, help='model name (default: IMG-CDDS or IMG with --no_cdds)')
+parser.add_argument('--model_name', type=str, default=None, help='model name (default: IMG-CDDS-pairwise; IMG-CDDS for independent heads; IMG without CDDS)')
 parser.add_argument('--suffix', type=str, default=None, help='set to the last `_xxx` in ckpt repo to eval results')
 parser.add_argument('--constractive', type=bool, default=False, help='consloss')
 parser.add_argument('--cons_lamb', type=float, default=1, help='consloss')
@@ -71,6 +71,8 @@ parser.add_argument('--max_n', type=int, default=2, help='saliency num')
 # CDDS ablations and auxiliary losses (original IMG is available with --no_cdds).
 parser.add_argument('--no_cdds', dest='use_cdds', action='store_false')
 parser.add_argument('--use_cdds', dest='use_cdds', action='store_true')
+parser.add_argument('--cdds_semantic_sharing', choices=('pairwise', 'independent'),
+                    default='pairwise', help='semantic decoder sharing within VT/AT pairs or four independent heads')
 parser.add_argument('--cdds_no_moment_mask', dest='cdds_moment_mask', action='store_false')
 parser.add_argument('--cdds_no_audio_weight', dest='cdds_audio_weight', action='store_false')
 parser.add_argument('--cdds_no_recovery', dest='cdds_recovery', action='store_false')
@@ -89,7 +91,12 @@ parser.add_argument('--cdds_noise_std', type=float, default=0.05)
 parser.add_argument('--cdds_noise_samples', type=int, default=2)
 configs = parser.parse_args()
 if configs.model_name is None:
-    configs.model_name = "IMG-CDDS" if configs.use_cdds else "IMG"
+    if not configs.use_cdds:
+        configs.model_name = "IMG"
+    elif configs.cdds_semantic_sharing == "pairwise":
+        configs.model_name = "IMG-CDDS-pairwise"
+    else:
+        configs.model_name = "IMG-CDDS"
 
 if configs.task == 'charades' or configs.task == 'charadesAM':
     # I3D visual features
@@ -342,6 +349,8 @@ elif configs.mode.lower() == 'test':
     pre_configs = load_json(os.path.join(model_dir, "configs.json"))
     # Old IMG checkpoints predate CDDS; keep the original architecture.
     pre_configs.setdefault("use_cdds", False)
+    # CDDS checkpoints saved before pair-wise sharing used independent heads.
+    pre_configs.setdefault("cdds_semantic_sharing", "independent")
     pre_configs.setdefault("model_name", configs.model_name)
     parser.set_defaults(**pre_configs)
     configs = parser.parse_args()

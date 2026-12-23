@@ -175,7 +175,7 @@ class DistributionSampler(nn.Module):
 
 
 class MomentCDDS(nn.Module):
-    """Four semantic heads, three private heads, and two directional samplers."""
+    """Pair-wise shared semantic heads, three private heads, and two directional samplers."""
     def __init__(self, configs):
         super().__init__()
         dim = configs.dim
@@ -187,7 +187,14 @@ class MomentCDDS(nn.Module):
         self.use_audio_weight = getattr(configs, "cdds_audio_weight", True)
         self.use_recovery = getattr(configs, "cdds_recovery", True)
         keys = ("v", "a", "tv", "ta")
-        self.semantic = nn.ModuleDict({key: _decoder(dim) for key in keys})
+        # V/Query-V and A/Query-A share semantic parameters within each pair,
+        # but the VT and AT semantic spaces must remain independent.
+        # Preserve the original independent heads for ablation/checkpoints.
+        self.semantic_sharing = getattr(configs, "cdds_semantic_sharing", "pairwise")
+        if self.semantic_sharing not in ("pairwise", "independent"):
+            raise ValueError("cdds_semantic_sharing must be pairwise or independent")
+        semantic_keys = ("vt", "at") if self.semantic_sharing == "pairwise" else keys
+        self.semantic = nn.ModuleDict({key: _decoder(dim) for key in semantic_keys})
         # Query V and Query A deliberately share a modality decoder.
         self.private = nn.ModuleDict({key: _decoder(dim) for key in ("v", "a", "t")})
         self.reconstruct = nn.ModuleDict({
@@ -204,6 +211,9 @@ class MomentCDDS(nn.Module):
         self.at_sampler = DistributionSampler(dim, **sampler_args)
 
     def _split(self, x, mask, key):
+        semantic_key = key
+        if self.semantic_sharing == "pairwise":
+            semantic_key = "vt" if key in ("v", "tv") else "at"
         private_key = "t" if key in ("tv", "ta") else key
         valid = mask.bool().unsqueeze(-1)
         x_valid = x.masked_fill(~valid, 0.0)
@@ -213,7 +223,7 @@ class MomentCDDS(nn.Module):
             h = x_valid
             if self.training and self.noise_std > 0:
                 h = (h + torch.randn_like(h) * self.noise_std).masked_fill(~valid, 0.0)
-            semantic.append(self.semantic[key](h))
+            semantic.append(self.semantic[semantic_key](h))
             private.append(self.private[private_key](h))
         s = torch.stack(semantic).mean(dim=0).masked_fill(~valid, 0.0)
         m = torch.stack(private).mean(dim=0).masked_fill(~valid, 0.0)

@@ -20,6 +20,39 @@ class CDDSTest(unittest.TestCase):
         self.start = torch.tensor([1, 0])
         self.end = torch.tensor([3, 2])
 
+    def test_pairwise_semantic_sharing(self):
+        self.assertEqual(set(self.module.semantic.keys()), {"vt", "at"})
+        self.assertEqual(set(self.module.private.keys()), {"v", "a", "t"})
+        # Same semantic head, same input, no noise: same output within a pair.
+        # The two pair heads must not share any trainable parameters.
+        self.module.eval()
+        x = torch.randn(2, 3, 8)
+        branches = self.module(x, x, x, x, self.q, self.q)
+        torch.testing.assert_close(branches["v"][1], branches["tv"][1])
+        torch.testing.assert_close(branches["a"][1], branches["ta"][1])
+        self.assertTrue(
+            set(map(id, self.module.semantic["vt"].parameters())).isdisjoint(
+                set(map(id, self.module.semantic["at"].parameters()))
+            )
+        )
+        # Verify that every stream backpropagates into its own pair head only.
+        for key, head, other in (("v", "vt", "at"), ("tv", "vt", "at"),
+                                 ("a", "at", "vt"), ("ta", "at", "vt")):
+            self.module.zero_grad(set_to_none=True)
+            _, semantic, _ = self.module._split(x, self.q, key)
+            semantic.square().mean().backward()
+            self.assertTrue(any(p.grad is not None and p.grad.abs().sum().item() > 0
+                                for p in self.module.semantic[head].parameters()))
+            self.assertTrue(all(p.grad is None for p in self.module.semantic[other].parameters()))
+
+    def test_independent_head_ablation_and_parameter_count(self):
+        independent = MomentCDDS(SimpleNamespace(dim=128, cdds_semantic_sharing="independent"))
+        pairwise = MomentCDDS(SimpleNamespace(dim=128))
+        self.assertEqual(set(independent.semantic.keys()), {"v", "a", "tv", "ta"})
+        self.assertEqual(set(pairwise.semantic.keys()), {"vt", "at"})
+        self.assertEqual(sum(p.numel() for p in independent.parameters()), 661120)
+        self.assertEqual(sum(p.numel() for p in pairwise.parameters()), 528768)
+
     def test_shapes_padding_and_gradients(self):
         branches = self.module(*self.inputs, self.va, self.q)
         self.assertEqual(set(self.module.private.keys()), {"v", "a", "t"})

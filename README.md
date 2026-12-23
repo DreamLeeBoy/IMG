@@ -116,8 +116,13 @@ of the image-text retrieval network.
 
 - Reuse the IMG feature encoders and video/audio self-attention. Split V, A,
   Query-V and Query-A into semantic and modality-private tokens **before**
-  the original cross-attention. Four semantic MLP heads are independent;
-  both textual private streams share one private MLP head.
+  the original cross-attention. The default semantic MLPs share parameters
+  **within each pair only**: V and Query-V share the VT semantic decoder;
+  A and Query-A share the AT semantic decoder. The VT and AT decoders are
+  independent, so video and audio never share semantic decoder parameters.
+  Video and audio retain independent modality-private heads, while both
+  textual private streams share one private MLP head. This gives two semantic
+  and three private heads (528,768 CDDS parameters at dim=128 with recovery).
 - Cross Transformer, CQAttention and CQConcat process semantic tokens. Gated
   video/audio private residuals are recovered *after* cross-modal interaction.
   The existing importance predictor, local/event/global fusion, saliency heads
@@ -153,20 +158,24 @@ These weight defaults are initial experimental choices, not tuned results.
 
 ### Run and ablate
 
-CDDS is enabled by default. A distinct default model name (`IMG-CDDS`) keeps
-new checkpoints separate from the original default `IMG` runs.
+CDDS is enabled by default with pair-wise shared semantics. Its default model
+name is now `IMG-CDDS-pairwise` to keep its checkpoints separate from the
+previous four-independent-head version (`IMG-CDDS`) and original IMG (`IMG`).
 
 ```bash
 python main.py --task charadesAM --visual_features i3d --mode train --gpu_idx 0
 # Original IMG baseline (no extra parameters or auxiliary loss):
 python main.py --task charadesAM --visual_features i3d --mode train --gpu_idx 0 --no_cdds --model_name IMG-baseline
-# Evaluate a CDDS checkpoint:
-python main.py --task charadesAM --visual_features i3d --mode test --gpu_idx 0 --model_name IMG-CDDS
+# Four-independent-head CDDS ablation:
+python main.py --task charadesAM --visual_features i3d --mode train --gpu_idx 0 --cdds_semantic_sharing independent --model_name IMG-CDDS-independent
+# Evaluate a pair-wise shared CDDS checkpoint:
+python main.py --task charadesAM --visual_features i3d --mode test --gpu_idx 0 --model_name IMG-CDDS-pairwise
 ```
 
 | Option | Default / effect |
 | --- | --- |
 | `--no_cdds` | Disable CDDS entirely. |
+| `--cdds_semantic_sharing` | `pairwise` (VT and AT each share internally); `independent` (four separate semantic heads). |
 | `--cdds_align_weight` | 0.1 (VT/AT distribution sampling alignment) |
 | `--cdds_modal_weight` | 0.05 (T_vm / T_am consistency) |
 | `--cdds_intra_modal_weight` | 0.01 (within-modality private consistency) |
@@ -188,7 +197,10 @@ set `--cdds_modal_weight 0`. TensorBoard logs the individual auxiliary terms
 under `cdds/`. `IMGNet` and `IMGNet4VLM` keep the original ten prediction
 outputs by default; the training loop explicitly requests an additional
 auxiliary dictionary. Old IMG checkpoints need the original architecture
-(`--no_cdds`, or a saved configuration without CDDS).
+(`--no_cdds`, or a saved configuration without CDDS). Previous CDDS checkpoints
+without a semantic-sharing flag load with independent heads when evaluated
+using their saved model name (e.g. `--model_name IMG-CDDS`); they cannot be
+loaded directly into the pair-wise shared architecture for resumed training.
 
 ### Checks
 
@@ -197,7 +209,8 @@ python -m py_compile model/cdds.py model/IMGNet.py main.py tests/test_cdds.py
 python -m unittest discover -s tests -p test_cdds.py
 ```
 
-The smoke tests cover channel-rank mapping, masking, inactive audio, gradients,
+The smoke tests cover pair-wise sharing and gradient routing, parameter counts,
+channel-rank mapping, masking, inactive audio, gradients,
 text-private distribution consistency, and both model entry points. They must
 be executed in the project's PyTorch/Transformers environment. No retrieval
 accuracy or training convergence is claimed by this implementation alone.
