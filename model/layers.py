@@ -4,6 +4,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from model.complementary import complementary_attention
 from torch.autograd import Variable
 
 from tqdm import tqdm
@@ -83,12 +84,13 @@ def get_mean_feature(feature,mask):
 
     
 class SlotAttention(nn.Module):
-    def __init__(self, iters, num_slots, dim,eps=1e-8):
+    def __init__(self, iters, num_slots, dim, eps=1e-8, ca_alpha=0.0):
         super().__init__()
         self.num_slots = num_slots
         self.iters = iters
         self.eps = eps
         self.scale = dim ** -0.5
+        self.ca_alpha = ca_alpha
 
         self.slots_mu = nn.Parameter(torch.randn(1, 1, dim))
 
@@ -132,9 +134,9 @@ class SlotAttention(nn.Module):
             q = self.to_q(slots)
 
             dots = torch.einsum('bid,bjd->bij', q, k) * self.scale
-            dots.masked_fill_(mask.unsqueeze(1)==0, -1e30)
-            attn = dots.softmax(dim=-1)
-            # attn = attn / attn.sum(dim=-1, keepdim=True)
+            attn, _ = complementary_attention(
+                dots, mask=mask.unsqueeze(1), dim=-1, alpha=self.ca_alpha
+            )
 
 
             updates = torch.einsum('bjd,bij->bid', v, attn)
@@ -493,11 +495,12 @@ class DepthwiseSeparableConvBlock(nn.Module):
         return output
 
 class CrossMultiHeadAttentionBlock(nn.Module):
-    def __init__(self, dim, num_heads, drop_rate):
+    def __init__(self, dim, num_heads, drop_rate, ca_alpha=0.0):
         super(CrossMultiHeadAttentionBlock, self).__init__()
         assert dim % num_heads == 0, 'The channels (%d) is not a multiple of attention heads (%d)' % (dim, num_heads)
         self.head_size, self.num_heads, self.dim = int(dim / num_heads), num_heads, dim
         self.dropout = nn.Dropout(p=drop_rate)
+        self.ca_alpha = ca_alpha
         self.query = Conv1D(in_dim=dim, out_dim=dim, kernel_size=1, stride=1, padding=0, bias=True)
         self.key = Conv1D(in_dim=dim, out_dim=dim, kernel_size=1, stride=1, padding=0, bias=True)
         self.value = Conv1D(in_dim=dim, out_dim=dim, kernel_size=1, stride=1, padding=0, bias=True)
@@ -534,14 +537,17 @@ class CrossMultiHeadAttentionBlock(nn.Module):
         value = self.transpose_for_scores(self.value(output2))
         attention_scores = torch.matmul(query, key.transpose(-1, -2))  # (batch_size, num_heads, seq_len, seq_len)
         attention_scores = attention_scores / math.sqrt(self.head_size)
-        mask = self.get_attention_mask(mask1, mask2)
-
-        mask = mask.type(torch.float32)
-        mask = (1.0 - mask.unsqueeze(1)) * (-1e30)  # (N, 1, Lq, L)
-        attention_scores = attention_scores+mask
-        oattention_probs = nn.Softmax(dim=-1)(attention_scores)  # (batch_size, num_heads, seq_len, seq_len)
-
-        attention_probs = self.dropout(oattention_probs)
+        # Keep raw scores until positive and negative branches are formed.
+        valid = None
+        if mask1 is not None:
+            valid = mask1.transpose(-1, -2).unsqueeze(1).bool()
+        if mask2 is not None:
+            key_valid = mask2.unsqueeze(1).bool()
+            valid = key_valid if valid is None else valid & key_valid
+        attention_probs, oattention_probs = complementary_attention(
+            attention_scores, mask=valid, dim=-1, alpha=self.ca_alpha
+        )
+        attention_probs = self.dropout(attention_probs)
         value = torch.matmul(attention_probs, value)  # (batch_size, num_heads, seq_len, head_size)
         value = self.combine_last_two_dim(value.permute(0, 2, 1, 3))  # (batch_size, seq_len, dim)
         # intermediate layer
@@ -556,11 +562,12 @@ class CrossMultiHeadAttentionBlock(nn.Module):
 
 
 class MultiHeadAttentionBlock(nn.Module):
-    def __init__(self, dim, num_heads, drop_rate):
+    def __init__(self, dim, num_heads, drop_rate, ca_alpha=0.0):
         super(MultiHeadAttentionBlock, self).__init__()
         assert dim % num_heads == 0, 'The channels (%d) is not a multiple of attention heads (%d)' % (dim, num_heads)
         self.head_size, self.num_heads, self.dim = int(dim / num_heads), num_heads, dim
         self.dropout = nn.Dropout(p=drop_rate)
+        self.ca_alpha = ca_alpha
         self.query = Conv1D(in_dim=dim, out_dim=dim, kernel_size=1, stride=1, padding=0, bias=True)
         self.key = Conv1D(in_dim=dim, out_dim=dim, kernel_size=1, stride=1, padding=0, bias=True)
         self.value = Conv1D(in_dim=dim, out_dim=dim, kernel_size=1, stride=1, padding=0, bias=True)
@@ -587,10 +594,10 @@ class MultiHeadAttentionBlock(nn.Module):
         value = self.transpose_for_scores(self.value(output))
         attention_scores = torch.matmul(query, key.transpose(-1, -2))
         attention_scores = attention_scores / math.sqrt(self.head_size)
-        if mask is not None:
-            mask = mask.unsqueeze(1).unsqueeze(2)
-            attention_scores = mask_logits(attention_scores, mask)
-        attention_probs = nn.Softmax(dim=-1)(attention_scores)
+        valid = None if mask is None else mask.unsqueeze(1).unsqueeze(2)
+        attention_probs, _ = complementary_attention(
+            attention_scores, mask=valid, dim=-1, alpha=self.ca_alpha
+        )
         attention_probs = self.dropout(attention_probs)
         value = torch.matmul(attention_probs, value)
         value = self.combine_last_two_dim(value.permute(0, 2, 1, 3))
@@ -739,7 +746,7 @@ class ConvBlockEncoder(nn.Module):
         return features
 
 class CQAttention(nn.Module):
-    def __init__(self, dim, drop_rate=0.0):
+    def __init__(self, dim, drop_rate=0.0, ca_alpha_q=0.0, ca_alpha_t=0.0):
         super(CQAttention, self).__init__()
         w4C = torch.empty(dim, 1)
         w4Q = torch.empty(dim, 1)
@@ -751,16 +758,23 @@ class CQAttention(nn.Module):
         self.w4Q = nn.Parameter(w4Q, requires_grad=True)
         self.w4mlu = nn.Parameter(w4mlu, requires_grad=True)
         self.dropout = nn.Dropout(p=drop_rate)
+        self.ca_alpha_q = ca_alpha_q
+        self.ca_alpha_t = ca_alpha_t
         self.cqa_linear = Conv1D(in_dim=4 * dim, out_dim=dim, kernel_size=1, stride=1, padding=0, bias=True)
 
     def forward(self, context, query, c_mask, q_mask):
         score = self.trilinear_attention(context, query)
-        score_ = nn.Softmax(dim=2)(score if q_mask == None else mask_logits(score, q_mask.unsqueeze(1)))
-        score_t = nn.Softmax(dim=1)(mask_logits(score, c_mask.unsqueeze(2)))
-        score_t = score_t.transpose(1, 2)
-        c2q = torch.matmul(score_, query)
-      #计算优化
-        q2c = torch.matmul(score_,torch.matmul(score_t, context))
+        q_valid = None if q_mask is None else q_mask.unsqueeze(1)
+        t_valid = None if c_mask is None else c_mask.unsqueeze(2)
+        q_weights, q_positive = complementary_attention(
+            score, mask=q_valid, dim=2, alpha=self.ca_alpha_q
+        )
+        t_weights, _ = complementary_attention(
+            score, mask=t_valid, dim=1, alpha=self.ca_alpha_t
+        )
+        c2q = torch.matmul(q_weights, query)
+        # Keep positive text routing; contrast only temporal weights in q2c.
+        q2c = torch.matmul(q_positive, torch.matmul(t_weights.transpose(1, 2), context))
         output = torch.cat([context, c2q, torch.mul(context, c2q), torch.mul(context, q2c)], dim=2)
         output = self.cqa_linear(output)
         return output
@@ -778,16 +792,19 @@ class CQAttention(nn.Module):
 
 
 class WeightedPool(nn.Module):
-    def __init__(self, dim):
+    def __init__(self, dim, ca_alpha=0.0):
         super(WeightedPool, self).__init__()
         weight = torch.empty(dim, 1)
         nn.init.xavier_uniform_(weight)
         self.weight = nn.Parameter(weight, requires_grad=True)
+        self.ca_alpha = ca_alpha
 
     def forward(self, x, mask):
-        alpha = torch.tensordot(x, self.weight, dims=1)
-        alpha = mask_logits(alpha, mask=mask.unsqueeze(2))
-        alphas = nn.Softmax(dim=1)(alpha)
+        score = torch.tensordot(x, self.weight, dims=1)
+        valid = None if mask is None else mask.unsqueeze(2)
+        alphas, _ = complementary_attention(
+            score, mask=valid, dim=1, alpha=self.ca_alpha
+        )
         pooled_x = torch.matmul(x.transpose(1, 2), alphas)
         pooled_x = pooled_x.squeeze(2)
         return pooled_x
@@ -1010,14 +1027,17 @@ class LocalAudioFusion(nn.Module):
 
         return av
 class EventAudioFusion(nn.Module):
-    def __init__(self, dim,num_heads,event_num,slot_layers,  drop_rate=0.0):
+    def __init__(self, dim, num_heads, event_num, slot_layers, drop_rate=0.0,
+                 ca_alpha_event=0.0, ca_alpha_slot=0.0):
         super(EventAudioFusion, self).__init__()  
         self.event_num=event_num
-        self.slot_attentiona =  SlotAttention(slot_layers, event_num, dim)
-        self.slot_attentionv =  SlotAttention(slot_layers, event_num, dim)
+        self.slot_attentiona = SlotAttention(slot_layers, event_num, dim, ca_alpha=ca_alpha_slot)
+        self.slot_attentionv = SlotAttention(slot_layers, event_num, dim, ca_alpha=ca_alpha_slot)
 
-        self.cross_transformer_a =  CrossMultiHeadAttentionBlock(dim=dim, num_heads=num_heads, drop_rate=drop_rate)
-        self.cross_transformer_v =  CrossMultiHeadAttentionBlock(dim=dim, num_heads=num_heads, drop_rate=drop_rate)
+        self.cross_transformer_a = CrossMultiHeadAttentionBlock(dim=dim, num_heads=num_heads, drop_rate=drop_rate,
+                                                               ca_alpha=ca_alpha_event)
+        self.cross_transformer_v = CrossMultiHeadAttentionBlock(dim=dim, num_heads=num_heads, drop_rate=drop_rate,
+                                                               ca_alpha=ca_alpha_event)
         
         self.fusion= ParameterFusion(dim=dim)
 
@@ -1074,10 +1094,10 @@ class Simple_GatedAttention(nn.Module):
         return output
 
 class GlobalAudioFusion(nn.Module):
-    def __init__(self, dim,  num_heads,  drop_rate=0.0):
+    def __init__(self, dim, num_heads, drop_rate=0.0, ca_alpha=0.0):
         super(GlobalAudioFusion, self).__init__()  
-        self.global_audio = WeightedPool(dim = dim)
-        self.global_video = WeightedPool(dim = dim)
+        self.global_audio = WeightedPool(dim=dim, ca_alpha=ca_alpha)
+        self.global_video = WeightedPool(dim=dim, ca_alpha=ca_alpha)
 
         self.downsamplea=DownSample(in_dim=2*dim,out_dim=dim,drop_rate=drop_rate)
         self.downsamplev=DownSample(in_dim=2*dim,out_dim=dim,drop_rate=drop_rate)

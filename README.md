@@ -102,6 +102,76 @@ Download [here](https://mega.nz/folder/gv93jDSI#U9Qf1ZuKdP8cIJj5sdK0bw) to get A
 
 ## Training
 
+### IMG-CA-Full (complementary residual attention)
+
+The `IMG-CA` branch applies a signed residual weight to six feature-modeling
+sites, without extra trainable parameters or intermediate GT supervision:
+
+```text
+A+ = softmax(S), A- = softmax(-S)
+W = A+ + alpha * (A+ - A-)
+Output = W @ Values
+```
+
+Both distributions use the same raw score tensor and the same valid-position
+mask. Negation happens before masking. A nonempty attention slice sums to one
+before dropout; it can contain negative weights and is not a probability
+distribution. Fully masked slices return zero. Cross-attention still returns
+the original nonnegative positive distribution to callers. The audio and video
+modules keep separate learned parameters.
+
+Train **CA-Full on Charades-STA with I3D video and PANNs audio features**:
+
+```bash
+python main.py --task charades --visual_features i3d --mode train \
+  --gpu_idx 0 --seed 515 --model_name IMG-CA-Full --ca_alpha 0.1
+```
+
+All seven coefficients default to the common `--ca_alpha 0.1`. Each stage can
+override that value individually:
+
+| Flag | Location |
+| --- | --- |
+| `--ca_alpha_q` | CQAttention, text dimension (c2q) |
+| `--ca_alpha_t` | CQAttention, temporal dimension (q2c with positive text routing) |
+| `--ca_alpha_cross` | VT/AT CrossMultiHeadAttentionBlock |
+| `--ca_alpha_self` | Standalone V/A `transformerv` and `transformera` |
+| `--ca_alpha_pool` | GlobalAudioFusion audio/video WeightedPool |
+| `--ca_alpha_event` | EventAudioFusion clip-to-event cross attention |
+| `--ca_alpha_slot` | EventAudioFusion SlotAttention iterative updates |
+
+Feature Encoder internal self-attention, VideoTextConcatenate pooling,
+ParameterPredictor pooling, LocalAudioFusion, prediction heads, and all original
+training losses remain in the original (non-complementary) mode. This branch
+does not add Gaussian-CDL from the separate loss-experiment branch. Parameters
+and checkpoint tensor shapes are unchanged. The common mask implementation
+now zeroes fully masked attention rows (the original cross-attention could
+return uniform weights there), including in zero-alpha runs.
+
+Ablation example: disable CA everywhere, then enable just temporal CQAttention.
+
+```bash
+python main.py --task charades --visual_features i3d --mode train \
+  --gpu_idx 0 --seed 515 --model_name IMG-CA-T --ca_alpha 0 --ca_alpha_t 0.1
+```
+
+Use `--ca_alpha 0` alone for the zero-CA baseline, with a different `--model_name`.
+CA-Full evaluation restores the saved per-stage settings from `configs.json`:
+
+```bash
+python main.py --task charades --visual_features i3d --mode test \
+  --gpu_idx 0 --model_name IMG-CA-Full
+```
+
+Use the same model name as the training run. The coefficient choices are
+experimental defaults, not optimized values. For CPU unit tests, run:
+
+```bash
+python -m unittest discover -s tests -p test_complementary_attention.py
+```
+
+### Original training invocation
+
 ```bash
 python main.py --task <charades|activitynet|charadesAM> --mode train --gpu_idx <GPU INDEX>
 ```

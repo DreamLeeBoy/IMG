@@ -1,9 +1,11 @@
 import os
 import argparse
+import sys
 import torch
 import torch.nn as nn
 from tqdm import tqdm
 from model.IMGNet import IMGNet,IMGNet4VLM, build_optimizer_and_scheduler
+from model.complementary import add_ca_arguments, resolve_ca_config, set_ca_checkpoint_defaults
 from util.data_util import load_i3d_video_features,load_internvideo_features,load_video_clip_sf_features, save_json, load_json, load_audio_features,fix_json
 from util.data_gen import gen_or_load_dataset
 from util.data_gen_iv2 import gen_or_load_dataset_iv2
@@ -54,7 +56,7 @@ parser.add_argument("--clip_norm", type=float, default=1.0, help="gradient clip 
 parser.add_argument("--warmup_proportion", type=float, default=0.0, help="warmup proportion")
 parser.add_argument("--period", type=int, default=100, help="training loss print period")
 parser.add_argument('--model_dir', type=str, default='ckpt', help='path to save trained model weights')
-parser.add_argument('--model_name', type=str, default='IMG', help='model name')
+parser.add_argument('--model_name', type=str, default='IMG-CA-Full', help='model name')
 parser.add_argument('--suffix', type=str, default=None, help='set to the last `_xxx` in ckpt repo to eval results')
 parser.add_argument('--constractive', type=bool, default=False, help='consloss')
 parser.add_argument('--cons_lamb', type=float, default=1, help='consloss')
@@ -68,7 +70,11 @@ parser.add_argument('--sa_lamb', type=float, default=0.5, help='saliency lamb')
 parser.add_argument('--kl_lamb', type=float, default=10, help='KD lamb')
 parser.add_argument('--slot_layers', type=int, default=3, help='slotAtt layers')
 parser.add_argument('--max_n', type=int, default=2, help='saliency num')
-configs = parser.parse_args()
+add_ca_arguments(parser)
+try:
+    configs = resolve_ca_config(parser.parse_args())
+except ValueError as exc:
+    parser.error(str(exc))
 
 if configs.task == 'charades' or configs.task == 'charadesAM':
     # I3D visual features
@@ -296,8 +302,11 @@ elif configs.mode.lower() == 'test':
     if not os.path.exists(model_dir):
         raise ValueError('No pre-trained weights exist')
     pre_configs = load_json(os.path.join(model_dir, "configs.json"))
-    parser.set_defaults(**pre_configs)
-    configs = parser.parse_args()
+    set_ca_checkpoint_defaults(parser, pre_configs, sys.argv[1:])
+    try:
+        configs = resolve_ca_config(parser.parse_args())
+    except ValueError as exc:
+        parser.error(str(exc))
     model = IMGNet(configs=configs, word_vectors=dataset['word_vector']).to(device)
     filename=get_last_checkpoint(model_dir)
     model.load_state_dict(torch.load(filename,map_location=device),strict=True)

@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from model.complementary import get_ca_alpha
 from model.layers import CrossMultiHeadAttentionBlock, DownSample,Embedding, ParameterPredictor,VisualProjection,CQAttention,MultiScaleFusion,ConvBlockEncoder,HighLightLayer, \
     ConditionedPredictor,PositionalEmbedding, WeightedPool,FeatureEncoder, LocalAudioFusion,EventAudioFusion,GlobalAudioFusion,Encoder, \
             FusionLayerAV, SequentialQueryAttention, PositionalEncoding, VideoTextConcatenate,MultiHeadAttentionBlock
@@ -54,23 +55,34 @@ class IMGNet(nn.Module):
 
         self.feature_encoderv=  Encoder(max_len=configs.max_pos_len,dim=configs.dim, num_heads=configs.num_heads, kernel_size=7, num_layers=2,
                                                drop_rate=configs.drop_rate)
-        self.transformerv =  MultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate)
-        self.cross_transformerv =  CrossMultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate)
+        self.transformerv = MultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate,
+                                                      ca_alpha=get_ca_alpha(configs, "self"))
+        self.cross_transformerv = CrossMultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate,
+                                                                 ca_alpha=get_ca_alpha(configs, "cross"))
         
         self.feature_encodera =  Encoder(max_len=configs.max_pos_len,dim=configs.dim, num_heads=configs.num_heads, kernel_size=7, num_layers=2,
                                               drop_rate=configs.drop_rate)
-        self.transformera =  MultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate)
-        self.cross_transformera =  CrossMultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate)
+        self.transformera = MultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate,
+                                                      ca_alpha=get_ca_alpha(configs, "self"))
+        self.cross_transformera = CrossMultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate,
+                                                                 ca_alpha=get_ca_alpha(configs, "cross"))
 
-        self.cq_attentionv = CQAttention(dim=configs.dim, drop_rate=configs.drop_rate)
+        self.cq_attentionv = CQAttention(dim=configs.dim, drop_rate=configs.drop_rate,
+                                           ca_alpha_q=get_ca_alpha(configs, "q"),
+                                           ca_alpha_t=get_ca_alpha(configs, "t"))
         self.cq_concatv = VideoTextConcatenate(dim=configs.dim)
-        self.cq_attentiona = CQAttention(dim=configs.dim, drop_rate=configs.drop_rate)
+        self.cq_attentiona = CQAttention(dim=configs.dim, drop_rate=configs.drop_rate,
+                                           ca_alpha_q=get_ca_alpha(configs, "q"),
+                                           ca_alpha_t=get_ca_alpha(configs, "t"))
         self.cq_concata = VideoTextConcatenate(dim=configs.dim)
         self.PPmodule= ParameterPredictor(dim=configs.dim)
 
         self.local_audio_fusion = LocalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
-        self.event_audio_fusion = EventAudioFusion(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
-        self.global_audio_fusion = GlobalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
+        self.event_audio_fusion = EventAudioFusion(dim=configs.dim, num_heads=configs.num_heads, event_num=configs.event_num, slot_layers=configs.slot_layers, drop_rate=configs.drop_rate,
+                                                 ca_alpha_event=get_ca_alpha(configs, "event"),
+                                                 ca_alpha_slot=get_ca_alpha(configs, "slot"))
+        self.global_audio_fusion = GlobalAudioFusion(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate,
+                                                   ca_alpha=get_ca_alpha(configs, "pool"))
         self.saliency_proj_v=nn.Linear(configs.dim,1)
         self.saliency_proj_a=nn.Linear(configs.dim,1)
         self.saliency_proj_av=nn.Linear(configs.dim,1)
@@ -224,23 +236,34 @@ class IMGNet4VLM(nn.Module):
 
         self.feature_encoderv=  Encoder(max_len=configs.max_pos_len,dim=configs.dim, num_heads=configs.num_heads, kernel_size=7, num_layers=2,
                                                drop_rate=configs.drop_rate)
-        self.transformerv =  MultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate)
-        self.cross_transformerv =  CrossMultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate)
+        self.transformerv = MultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate,
+                                                      ca_alpha=get_ca_alpha(configs, "self"))
+        self.cross_transformerv = CrossMultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate,
+                                                                 ca_alpha=get_ca_alpha(configs, "cross"))
         
         self.feature_encodera =  Encoder(max_len=configs.max_pos_len,dim=configs.dim, num_heads=configs.num_heads, kernel_size=7, num_layers=2,
                                               drop_rate=configs.drop_rate)
-        self.transformera =  MultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate)
-        self.cross_transformera =  CrossMultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate)
+        self.transformera = MultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate,
+                                                      ca_alpha=get_ca_alpha(configs, "self"))
+        self.cross_transformera = CrossMultiHeadAttentionBlock(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate,
+                                                                 ca_alpha=get_ca_alpha(configs, "cross"))
 
-        self.cq_attentionv = CQAttention(dim=configs.dim, drop_rate=configs.drop_rate)
+        self.cq_attentionv = CQAttention(dim=configs.dim, drop_rate=configs.drop_rate,
+                                           ca_alpha_q=get_ca_alpha(configs, "q"),
+                                           ca_alpha_t=get_ca_alpha(configs, "t"))
         self.cq_concatv = VideoTextConcatenate(dim=configs.dim)
-        self.cq_attentiona = CQAttention(dim=configs.dim, drop_rate=configs.drop_rate)
+        self.cq_attentiona = CQAttention(dim=configs.dim, drop_rate=configs.drop_rate,
+                                           ca_alpha_q=get_ca_alpha(configs, "q"),
+                                           ca_alpha_t=get_ca_alpha(configs, "t"))
         self.cq_concata = VideoTextConcatenate(dim=configs.dim)
         self.PPmodule= ParameterPredictor(dim=configs.dim)
 
         self.local_audio_fusion = LocalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
-        self.event_audio_fusion = EventAudioFusion(dim=configs.dim,num_heads=configs.num_heads,event_num=configs.event_num,slot_layers=configs.slot_layers,drop_rate=configs.drop_rate)
-        self.global_audio_fusion = GlobalAudioFusion(dim=configs.dim,num_heads=configs.num_heads,drop_rate=configs.drop_rate)
+        self.event_audio_fusion = EventAudioFusion(dim=configs.dim, num_heads=configs.num_heads, event_num=configs.event_num, slot_layers=configs.slot_layers, drop_rate=configs.drop_rate,
+                                                 ca_alpha_event=get_ca_alpha(configs, "event"),
+                                                 ca_alpha_slot=get_ca_alpha(configs, "slot"))
+        self.global_audio_fusion = GlobalAudioFusion(dim=configs.dim, num_heads=configs.num_heads, drop_rate=configs.drop_rate,
+                                                   ca_alpha=get_ca_alpha(configs, "pool"))
         self.saliency_proj_v=nn.Linear(configs.dim,1)
         self.saliency_proj_a=nn.Linear(configs.dim,1)
         self.saliency_proj_av=nn.Linear(configs.dim,1)
