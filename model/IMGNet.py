@@ -5,9 +5,8 @@ from model.layers import CrossMultiHeadAttentionBlock, DownSample,Embedding, Par
     ConditionedPredictor,PositionalEmbedding, WeightedPool,FeatureEncoder, LocalAudioFusion,EventAudioFusion,GlobalAudioFusion,Encoder, \
             FusionLayerAV, SequentialQueryAttention, PositionalEncoding, VideoTextConcatenate,MultiHeadAttentionBlock
 from model.cdds import MomentCDDS
-from transformers import AdamW, get_linear_schedule_with_warmup
+from transformers import get_linear_schedule_with_warmup
 import random
-from IPython import embed
 import numpy as np
 
 

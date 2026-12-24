@@ -7,12 +7,12 @@ from model.IMGNet import IMGNet,IMGNet4VLM, build_optimizer_and_scheduler
 from util.data_util import load_i3d_video_features,load_internvideo_features,load_video_clip_sf_features, save_json, load_json, load_audio_features,fix_json
 from util.data_gen import gen_or_load_dataset
 from util.data_gen_iv2 import gen_or_load_dataset_iv2
-from util.data_loader import get_train_loader, get_test_loader
+from util.data_loader import (get_train_loader, get_test_loader, repeated_query_spans,
+                              other_positive_mask)
 from util.runner_utils import set_th_config, convert_length_to_mask, eval_test, filter_checkpoints, \
     get_last_checkpoint, grader
 import numpy as np
 import faulthandler
-from IPython import embed
 from torch.utils.tensorboard import SummaryWriter
 from warm_up import ExpUp
 
@@ -54,7 +54,7 @@ parser.add_argument("--clip_norm", type=float, default=1.0, help="gradient clip 
 parser.add_argument("--warmup_proportion", type=float, default=0.0, help="warmup proportion")
 parser.add_argument("--period", type=int, default=100, help="training loss print period")
 parser.add_argument('--model_dir', type=str, default='ckpt', help='path to save trained model weights')
-parser.add_argument('--model_name', type=str, default=None, help='model name (default: IMG-CDDS-pairwise; IMG-CDDS for independent heads; IMG without CDDS)')
+parser.add_argument('--model_name', type=str, default=None, help='checkpoint prefix, derived from CDDS architecture and sharing by default')
 parser.add_argument('--suffix', type=str, default=None, help='set to the last `_xxx` in ckpt repo to eval results')
 parser.add_argument('--constractive', type=bool, default=False, help='consloss')
 parser.add_argument('--cons_lamb', type=float, default=1, help='consloss')
@@ -71,6 +71,14 @@ parser.add_argument('--max_n', type=int, default=2, help='saliency num')
 # CDDS ablations and auxiliary losses (original IMG is available with --no_cdds).
 parser.add_argument('--no_cdds', dest='use_cdds', action='store_false')
 parser.add_argument('--use_cdds', dest='use_cdds', action='store_true')
+parser.add_argument('--cdds_arch', choices=('unet', 'mlp'), default='unet',
+                    help='CDDS section 3.1 dual-path ViT or legacy IMG-CDDS MLP')
+parser.add_argument('--cdds_depth', type=int, default=2,
+                    help='number of ViT levels in the encoder and each decoder')
+parser.add_argument('--cdds_contrast', choices=('temporal', 'legacy'), default=None,
+                    help='same-video GT/background InfoNCE or legacy batch negatives')
+parser.add_argument('--cdds_bg_margin', type=int, default=1,
+                    help='ignore this many clips on each side of known positives')
 parser.add_argument('--cdds_semantic_sharing', choices=('pairwise', 'independent'),
                     default='pairwise', help='semantic decoder sharing within VT/AT pairs or four independent heads')
 parser.add_argument('--cdds_no_moment_mask', dest='cdds_moment_mask', action='store_false')
@@ -78,11 +86,13 @@ parser.add_argument('--cdds_no_audio_weight', dest='cdds_audio_weight', action='
 parser.add_argument('--cdds_no_recovery', dest='cdds_recovery', action='store_false')
 parser.set_defaults(use_cdds=True, cdds_moment_mask=True, cdds_audio_weight=True,
                     cdds_recovery=True)
-parser.add_argument('--cdds_align_weight', type=float, default=0.1)
+parser.add_argument('--cdds_align_weight', type=float, default=0.1,
+                    help='weight for bidirectional semantic contrast')
 parser.add_argument('--cdds_modal_weight', type=float, default=0.05)
 parser.add_argument('--cdds_intra_modal_weight', type=float, default=0.01)
 parser.add_argument('--cdds_rec_weight', type=float, default=0.1)
-parser.add_argument('--cdds_xrec_weight', type=float, default=0.05)
+parser.add_argument('--cdds_xrec_weight', type=float, default=0.05,
+                    help='weight for reconstruction from mapped tokens')
 parser.add_argument('--cdds_sep_weight', type=float, default=0.01)
 parser.add_argument('--cdds_warmup_epochs', type=int, default=5)
 parser.add_argument('--cdds_topk', type=int, default=8)
@@ -90,9 +100,23 @@ parser.add_argument('--cdds_temperature', type=float, default=0.1)
 parser.add_argument('--cdds_noise_std', type=float, default=0.05)
 parser.add_argument('--cdds_noise_samples', type=int, default=2)
 configs = parser.parse_args()
+if configs.cdds_contrast is None:
+    configs.cdds_contrast = ("temporal" if configs.cdds_arch == "unet"
+                             and configs.cdds_moment_mask else "legacy")
+if configs.cdds_bg_margin < 0:
+    parser.error("--cdds_bg_margin cannot be negative")
+if configs.cdds_contrast == "temporal" and not configs.cdds_moment_mask:
+    parser.error("temporal contrast requires the GT mask; use --cdds_contrast legacy for this ablation")
+sample_alignment = configs.use_cdds and (configs.cdds_align_weight != 0 or
+                                         configs.cdds_xrec_weight != 0)
 if configs.model_name is None:
     if not configs.use_cdds:
         configs.model_name = "IMG"
+    elif configs.cdds_arch == "unet" or configs.cdds_contrast == "temporal":
+        configs.model_name = "IMG-CDDS-{}-{}-d{}-n{}".format(
+            configs.cdds_arch, configs.cdds_semantic_sharing, configs.dim, configs.cdds_depth)
+        if sample_alignment:
+            configs.model_name += "-" + configs.cdds_contrast
     elif configs.cdds_semantic_sharing == "pairwise":
         configs.model_name = "IMG-CDDS-pairwise"
     else:
@@ -196,7 +220,13 @@ model_dir = os.path.join(home_dir, "model")
 if configs.mode.lower() == 'train':
     if not os.path.exists(model_dir):
         os.makedirs(model_dir)
-    eval_period = num_train_batches // 2
+    eval_period = max(1, num_train_batches // 2)
+    repeated = {}
+    if sample_alignment and configs.cdds_contrast == "temporal":
+        iv2_train = None
+        if configs.visual_features == "iv2" and configs.task in ("charades", "charadesAM"):
+            iv2_train = os.path.join("data", "dataset", "charades", "charades_sta_train_tvr_format.jsonl")
+        repeated = repeated_query_spans(dataset['train_set'], iv2_train)
     save_json(vars(configs), os.path.join(model_dir, 'configs.json'), sort_keys=True, save_pretty=True)
     # build model
     if text_features is None:
@@ -228,7 +258,7 @@ if configs.mode.lower() == 'train':
             global_step += 1
             
             
-            _ , vfeats, vfeat_lens, afeats,tfeats, tfeat_lens,  word_ids, char_ids, s_labels, e_labels,h_labels,pos,neg = data
+            records, vfeats, vfeat_lens, afeats,tfeats, tfeat_lens, word_ids, char_ids, s_labels, e_labels,h_labels,pos,neg = data
             # prepare features
             vfeats, vfeat_lens = vfeats.to(device), vfeat_lens.to(device)
             afeats= afeats.to(device)
@@ -283,10 +313,11 @@ if configs.mode.lower() == 'train':
             total_loss += configs.kl_lamb * warm *(torch.sum(boola*kl_loss1)/(valid+1e-6)+kl_loss2.mean()) # kl loss
             total_loss += configs.ia_lamb * ga_loss             # Importantn-Aware Module loss 
             if cdds_aux is not None:
+                exclude = other_positive_mask(records, repeated, video_mask.size(1))
                 cdds_losses = model.cdds.compute_losses(
                     cdds_aux, video_mask, cdds_q_mask, s_labels, e_labels, boola,
-                    sample_alignment=(configs.cdds_align_weight != 0 or
-                                      configs.cdds_xrec_weight != 0)
+                    sample_alignment=sample_alignment,
+                    exclude_mask=None if exclude is None else exclude.to(device),
                 )
                 align = cdds_losses["vt"] + cdds_losses["audio_fraction"] * cdds_losses["at"]
                 cdds_loss = (
@@ -349,6 +380,8 @@ elif configs.mode.lower() == 'test':
     pre_configs = load_json(os.path.join(model_dir, "configs.json"))
     # Old IMG checkpoints predate CDDS; keep the original architecture.
     pre_configs.setdefault("use_cdds", False)
+    pre_configs.setdefault("cdds_arch", "mlp")
+    pre_configs.setdefault("cdds_contrast", "legacy")
     # CDDS checkpoints saved before pair-wise sharing used independent heads.
     pre_configs.setdefault("cdds_semantic_sharing", "independent")
     pre_configs.setdefault("model_name", configs.model_name)

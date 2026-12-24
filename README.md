@@ -109,111 +109,93 @@ python main.py --task <charades|activitynet|charadesAM> --mode train --gpu_idx <
 ## IMG-CDDS branch
 
 This branch adapts [Constrained Decoupling and Distribution Sampling (CDDS)](https://arxiv.org/abs/2603.05566)
-to video moment retrieval. It is an experimental adaptation, not an exact reproduction
-of the image-text retrieval network.
+to video moment retrieval. The default trains a dual-path ViT with temporal
+contrast and cross-reconstruction. See the [Chinese training guide](CDDS_STAGE2.md).
 
-### Architecture
+### Stage 1: dual-path decoupling
 
-- Reuse the IMG feature encoders and video/audio self-attention. Split V, A,
-  Query-V and Query-A into semantic and modality-private tokens **before**
-  the original cross-attention. The default semantic MLPs share parameters
-  **within each pair only**: V and Query-V share the VT semantic decoder;
-  A and Query-A share the AT semantic decoder. The VT and AT decoders are
-  independent, so video and audio never share semantic decoder parameters.
-  Video and audio retain independent modality-private heads, while both
-  textual private streams share one private MLP head. This gives two semantic
-  and three private heads (528,768 CDDS parameters at dim=128 with recovery).
-- Cross Transformer, CQAttention and CQConcat process semantic tokens. Gated
-  video/audio private residuals are recovered *after* cross-modal interaction.
-  The existing importance predictor, local/event/global fusion, saliency heads
-  and moment predictors remain unchanged.
-- Training only: estimate channel correlations using Gaussian-moment KL,
-  learn a mean/std-based soft selection threshold and cap it at top-k;
-  sample empirical equal-percentile values bidirectionally between V and
-  Query-V and between A and Query-A. Same-source-position positives and
-  other-example token negatives provide a semantic consistency loss.
-  The original CDDS dual-path Transformer U-Net and hard sparsification
-  are replaced by lightweight dual-path MLP heads and differentiable
-  selected-channel weights. Small Gaussian perturbations are averaged during
-  training and disabled in evaluation.
-- Use the ground-truth moment for the VT and AT sampling populations (not
-  all background clips). The existing detached `boola` audio-relevance mask
-  filters AT clips and their corresponding text tokens; the fraction of
-  active examples additionally scales the AT loss. Neither labels nor
-  distribution sampling are required by inference.
-- Symmetric Gaussian KL aligns the textual private distributions
-  (T_vm vs T_am) in a common decoder space. A small non-negative
-  within-modality KL regularizer, original-feature and cross-semantic
-  reconstruction, and a squared-cosine separation penalty complete the
-  auxiliary objective. All use valid-token masks. The intra-modal KL
-  follows the *stated intent* of CDDS Eq. 12 rather than minimizing a
-  positive similarity term.
+See [CDDS §3.1, Fig. 2, Eqs. (1)–(4)](https://arxiv.org/pdf/2603.05566#page=3)
+and the [Chinese integration notes](CDDS_STAGE1.md).
 
-With `w_a` the active audio fraction and a five-epoch linear warm-up by
-default, the additional objective is:
-`0.1 * (L_vt + w_a * L_at) + 0.05 * L_text_modal
-+ 0.01 * L_within_modal + 0.1 * L_rec
-+ 0.05 * L_xrec + 0.01 * L_sep`.
-These weight defaults are initial experimental choices, not tuned results.
+- Both IMG entry points use the contextual clip, audio and query embeddings
+  immediately before cross-attention. Each token keeps its original position.
+- Each stream has a two-block ViT encoder. A single shared ViT block encodes
+  Gaussian noise. The semantic and private decoders see the same perturbed
+  hidden state and clean encoder skips. Each decoder level applies a ViT block
+  and projects its concatenation with the mirrored skip back to `dim`.
+  The two outputs are averaged separately over draws.
+- The branch keeps pairwise semantic sharing for V/Query-V and A/Query-A.
+  The private decoders are V, A and T. All streams retain their padding masks.
+- The model returns the original ten outputs. With `return_aux=True`, the
+  eleventh output maps `v`, `a`, `tv`, `ta` to
+  `(detached_input, semantic, private)`. No labels enter the decoupler.
+  Only semantic tokens enter the original cross-modal interaction. Gated
+  private recovery for video/audio follows that interaction.
+
+### Stage 2: training-only distribution alignment
+
+- Compute directed Gaussian channel KL on valid GT and query tokens. Apply
+  a learned soft threshold to the nearest channels. Estimate ranks and
+  interpolate target quantiles separately for each video-query pair.
+- Each mapped GT clip competes against its original clip and eligible
+  background clips in the same video. Ignore other GT clips, alternate
+  annotated occurrences of the same query, a boundary margin and padding.
+  Reverse contrast uses valid word positions within the query. Skip
+  degenerate directions without usable negatives or distinct source ranks.
+- The audio branch uses IMG's relevance mask. No moment labels or distribution
+  sampling are used at inference. Training retains the original IMG losses.
 
 ### Run and ablate
 
-CDDS is enabled by default with pair-wise shared semantics. Its default model
-name is now `IMG-CDDS-pairwise` to keep its checkpoints separate from the
-previous four-independent-head version (`IMG-CDDS`) and original IMG (`IMG`).
-
 ```bash
-python main.py --task charadesAM --visual_features i3d --mode train --gpu_idx 0
-# Original IMG baseline (no extra parameters or auxiliary loss):
-python main.py --task charadesAM --visual_features i3d --mode train --gpu_idx 0 --no_cdds --model_name IMG-baseline
-# Four-independent-head CDDS ablation:
-python main.py --task charadesAM --visual_features i3d --mode train --gpu_idx 0 --cdds_semantic_sharing independent --model_name IMG-CDDS-independent
-# Evaluate a pair-wise shared CDDS checkpoint:
-python main.py --task charadesAM --visual_features i3d --mode test --gpu_idx 0 --model_name IMG-CDDS-pairwise
+# Preview all four jobs without data. Remove DRY_RUN=1 to train.
+DRY_RUN=1 bash run_img_main_experiments_seed0515.sh
+# Charades I3D only, then the same job without sampling.
+EXPERIMENT=01 bash run_img_main_experiments_seed0515.sh
+EXPERIMENT=01 VARIANT=stage1 bash run_img_main_experiments_seed0515.sh
+# Paper width and depth, using IMG's pre-extracted Charades features.
+python main.py --task charades --visual_features i3d --mode train --gpu_idx 0 --dim 512 --cdds_arch unet --cdds_depth 2
+# Same structure with the original IMG width.
+python main.py --task charades --visual_features i3d --mode train --gpu_idx 0 --dim 128
+# Original IMG-CDDS and pure IMG.
+python main.py --task charades --visual_features i3d --mode train --gpu_idx 0 --cdds_arch mlp
+python main.py --task charades --visual_features i3d --mode train --gpu_idx 0 --no_cdds
 ```
+
+For evaluation reuse the training options with `--mode test`. The new default
+checkpoint prefix is `IMG-CDDS-unet-{sharing}-d{dim}-n{depth}-temporal`. An explicit
+`--model_name` overrides it. For earlier checkpoints use the corresponding
+model name. Saved CDDS configurations without `cdds_arch` select the legacy
+MLP. Old pre-CDDS configurations still select plain IMG.
 
 | Option | Default / effect |
 | --- | --- |
-| `--no_cdds` | Disable CDDS entirely. |
-| `--cdds_semantic_sharing` | `pairwise` (VT and AT each share internally); `independent` (four separate semantic heads). |
-| `--cdds_align_weight` | 0.1 (VT/AT distribution sampling alignment) |
-| `--cdds_modal_weight` | 0.05 (T_vm / T_am consistency) |
-| `--cdds_intra_modal_weight` | 0.01 (within-modality private consistency) |
-| `--cdds_rec_weight` | 0.1 (original embedding reconstruction) |
-| `--cdds_xrec_weight` | 0.05 (cross-semantic reconstruction) |
-| `--cdds_sep_weight` | 0.01 (semantic/private separation) |
-| `--cdds_no_moment_mask` | Use all valid clips for sampling, rather than GT clips. |
-| `--cdds_no_audio_weight` | Do not filter AT sampling by audio relevance. |
-| `--cdds_no_recovery` | Disable private residual recovery. |
-| `--cdds_topk` | 8 (maximum associated channels) |
-| `--cdds_temperature` | 0.1 (contrastive temperature) |
-| `--cdds_noise_std` | 0.05 (set 0 to disable noise) |
-| `--cdds_noise_samples` | 2 (training perturbations averaged) |
-| `--cdds_warmup_epochs` | 5 (0 disables the auxiliary warm-up) |
-
-To isolate decoupling/reconstruction from distribution sampling, set both
-`--cdds_align_weight 0 --cdds_xrec_weight 0`. To isolate text-private alignment,
-set `--cdds_modal_weight 0`. TensorBoard logs the individual auxiliary terms
-under `cdds/`. `IMGNet` and `IMGNet4VLM` keep the original ten prediction
-outputs by default; the training loop explicitly requests an additional
-auxiliary dictionary. Old IMG checkpoints need the original architecture
-(`--no_cdds`, or a saved configuration without CDDS). Previous CDDS checkpoints
-without a semantic-sharing flag load with independent heads when evaluated
-using their saved model name (e.g. `--model_name IMG-CDDS`); they cannot be
-loaded directly into the pair-wise shared architecture for resumed training.
+| `--cdds_arch` | `unet` by default, `mlp` for legacy checkpoints and ablations |
+| `--cdds_depth` | 2 encoder blocks and 2 blocks per decoder |
+| `--dim` | 128 in IMG, set to 512 for the width in CDDS §4.2 |
+| `--cdds_semantic_sharing` | `pairwise` or `independent` |
+| `--cdds_noise_std` | 0.05 at the noise encoder input. Zero disables perturbations |
+| `--cdds_noise_samples` | 2 training draws. Evaluation uses one clean pass |
+| `--cdds_contrast` | `temporal` for UNet, `legacy` for MLP or unmasked training |
+| `--cdds_bg_margin` | 1 clip on either side of each annotated positive |
+| `--cdds_align_weight`, `--cdds_xrec_weight` | 0.1 / 0.05. Set both to 0 to skip sampling |
+| `--cdds_modal_weight`, `--cdds_intra_modal_weight` | 0.05 / 0.01 |
+| `--cdds_rec_weight`, `--cdds_sep_weight` | 0.1 / 0.01 |
+| `--cdds_warmup_epochs` | 5 |
+| `--cdds_no_recovery` | Disable private residual recovery |
+| `--cdds_no_moment_mask` | Disable the GT mask for `legacy` only |
+| `--cdds_no_audio_weight` | Include all examples in audio alignment |
+| `--cdds_topk`, `--cdds_temperature` | 8 channels / 0.1 |
 
 ### Checks
 
 ```bash
-python -m py_compile model/cdds.py model/IMGNet.py main.py tests/test_cdds.py
-python -m unittest discover -s tests -p test_cdds.py
+python -m unittest discover -s tests -p "test_cdds*.py" -v
 ```
 
-The smoke tests cover pair-wise sharing and gradient routing, parameter counts,
-channel-rank mapping, masking, inactive audio, gradients,
-text-private distribution consistency, and both model entry points. They must
-be executed in the project's PyTorch/Transformers environment. No retrieval
-accuracy or training convergence is claimed by this implementation alone.
+The tests include encoder reuse, encoded noise, mirrored skips, averaging
+after decoding, padding, gradients, both IMG entry points, CDF pairing,
+alternate positives, InfoNCE denominators and legacy compatibility.
 
 ## Inference
 
@@ -222,7 +204,9 @@ accuracy or training convergence is claimed by this implementation alone.
 python main.py --task <charades|activitynet|charadesAM> --mode test --gpu_idx <GPU INDEX>
 ```
 
-Change the config `model_name` in `main.py` to the model_name of `your checkpoint`.
+For Bash runs, reuse the logged `--model_name` and `--model_dir` values and the
+same task and feature options. The script saves the exact command in its
+console output. Each checkpoint directory also includes `configs.json`.
 
 
 

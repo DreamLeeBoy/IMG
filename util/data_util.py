@@ -62,7 +62,7 @@ def load_video_features(root, max_position_length,audio_feature):
     vid_list=[]
     filenames = glob.glob(os.path.join(root, "*.npy"))
     for filename in tqdm(filenames, total=len(filenames), desc="load video features"):
-        video_id = filename.split("/")[-1].split(".")[0]
+        video_id = os.path.basename(filename).split(".")[0]
         feature = np.load(filename)
         if max_position_length is None:
             video_features[video_id] = feature
@@ -79,7 +79,7 @@ def load_i3d_video_features(root, max_position_length,audio_feature):
     vid_list=[]
     filenames = glob.glob(os.path.join(root, "*.npy"))
     for filename in tqdm(filenames, total=len(filenames), desc="load video features"):
-        video_id = filename.split("/")[-1].split(".")[0]
+        video_id = os.path.basename(filename).split(".")[0]
         feature = np.load(filename)
         if max_position_length is None:
             video_features[video_id] = feature
@@ -103,7 +103,7 @@ def load_video_clip_sf_features(root, max_position_length,audio_feature):
     vroot=root+"/visual_features"
     filenames = glob.glob(os.path.join(vroot, "*.npy"))
     for filename in tqdm(filenames, total=len(filenames), desc="load clip video features"):
-        video_id = filename.split("/")[-1].split(".")[0]
+        video_id = os.path.basename(filename).split(".")[0]
         feature = np.load(filename)
         new_feature = visual_feature_sampling(feature, max_num_clips=max_position_length)
         sf_features[video_id]=rescale(sf_features[video_id],new_feature)
@@ -119,7 +119,7 @@ def load_video_clip_sf_features(root, max_position_length,audio_feature):
     troot=root+"/text_features"
     filenames = glob.glob(os.path.join(troot, "*.npy"))
     for filename in tqdm(filenames, total=len(filenames), desc="load clip text features"):
-        video_id = filename.split("/")[-1].split(".")[0]
+        video_id = os.path.basename(filename).split(".")[0]
         feature = np.load(filename)
         text_features[video_id] = feature
 
@@ -131,7 +131,7 @@ def load_internvideo_features(root, max_position_length,audio_feature):
     filenames = os.listdir(os.path.join(root,"visual_features_6b"))
     for filename in tqdm(filenames, total=len(filenames), desc="load video features"):
         filename = os.path.join(root,"visual_features_6b",filename)
-        video_id = filename.split("/")[-1].split(".")[0]
+        video_id = os.path.basename(filename).split(".")[0]
         feature = torch.load(filename).numpy()
         if max_position_length is None:
             video_features[video_id] = feature
@@ -147,7 +147,7 @@ def load_internvideo_features(root, max_position_length,audio_feature):
     fl = os.listdir(os.path.join(root,'llama2_txt'))
     for filename in tqdm(fl, total=len(fl), desc="load llama2 text features"):
         filename = os.path.join(root,"llama2_txt",filename)
-        tid = filename.split("/")[-1].split(".")[0]
+        tid = os.path.basename(filename).split(".")[0]
         tid = tid[:3]+"_"+tid[3:]
         feature = torch.load(filename).numpy()
         text_features[tid]=feature
@@ -178,7 +178,7 @@ def load_audio_features_PANN(root, max_position_length):
     audio_features = dict()
     filenames = glob.glob(os.path.join(root, "*.npy"))
     for filename in tqdm(filenames, total=len(filenames), desc="load audio features"):
-        video_id = filename.split("/")[-1].split(".")[0]
+        video_id = os.path.basename(filename).split(".")[0]
         feature = np.load(filename)
         if max_position_length is None:
             audio_features[video_id] = feature

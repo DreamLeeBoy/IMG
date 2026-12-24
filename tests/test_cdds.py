@@ -9,7 +9,8 @@ from model.cdds import MomentCDDS, DistributionSampler, _text_modal_consistency
 class CDDSTest(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(7)
-        self.cfg = SimpleNamespace(dim=8, cdds_topk=3, cdds_noise_std=0.0)
+        # Pin the pre-UNet regression checks (including exact parameter counts).
+        self.cfg = SimpleNamespace(dim=8, cdds_arch="mlp", cdds_topk=3, cdds_noise_std=0.0)
         self.module = MomentCDDS(self.cfg)
         self.va = torch.tensor([[1, 1, 1, 1, 0], [1, 1, 1, 0, 0]]).float()
         self.q = torch.tensor([[1, 1, 1], [1, 1, 0]]).float()
@@ -46,8 +47,8 @@ class CDDSTest(unittest.TestCase):
             self.assertTrue(all(p.grad is None for p in self.module.semantic[other].parameters()))
 
     def test_independent_head_ablation_and_parameter_count(self):
-        independent = MomentCDDS(SimpleNamespace(dim=128, cdds_semantic_sharing="independent"))
-        pairwise = MomentCDDS(SimpleNamespace(dim=128))
+        independent = MomentCDDS(SimpleNamespace(dim=128, cdds_arch="mlp", cdds_semantic_sharing="independent"))
+        pairwise = MomentCDDS(SimpleNamespace(dim=128, cdds_arch="mlp"))
         self.assertEqual(set(independent.semantic.keys()), {"v", "a", "tv", "ta"})
         self.assertEqual(set(pairwise.semantic.keys()), {"vt", "at"})
         self.assertEqual(sum(p.numel() for p in independent.parameters()), 661120)
@@ -143,7 +144,7 @@ class IMGIntegrationTest(unittest.TestCase):
             word_size=20, char_size=20, word_dim=12, char_dim=5,
             video_feature_dim=12, audio_feature_dim=6, text_feature_dim=10,
             event_num=2, slot_layers=1, layers=1, use_cdds=True,
-            cdds_noise_std=0.0, cdds_topk=2,
+            cdds_arch="unet", cdds_noise_std=0.05, cdds_topk=2,
         )
         video, audio = torch.randn(2, 6, 12), torch.randn(2, 6, 6)
         text = torch.randn(2, 3, 10)
@@ -169,6 +170,8 @@ class IMGIntegrationTest(unittest.TestCase):
             loss = loss + sum(v for k, v in aux_losses.items() if k != "audio_fraction")
             self.assertTrue(torch.isfinite(loss).item())
             loss.backward()
+            self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0
+                                for p in model.cdds.noise_encoder.parameters()))
             model.eval()
             with torch.no_grad():
                 self.assertEqual(len(model(*args)), 10)

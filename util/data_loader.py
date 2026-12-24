@@ -1,9 +1,68 @@
+import json
+import os
+import warnings
+
 import numpy as np
 import torch
 import torch.utils.data
-from util.data_util import pad_seq, pad_char_seq, pad_video_seq
+from util.data_util import pad_seq, pad_char_seq, pad_video_seq, time_to_index
 import random
 import math
+
+
+def _query_key(record):
+    # Prefer tokens to vocabulary IDs (different unknown words can share IDs).
+    words = record.get("words")
+    return record["vid"], tuple(words) if words else record["qid"]
+
+
+def _iv2_alternates(train_path):
+    # The original IV2 cache keeps only windows[0]. Read additional windows
+    # for exclusion without changing the localization labels or the cache.
+    extra = {}
+    if not os.path.isfile(train_path):
+        warnings.warn("IV2 training JSONL missing. Only cached GT spans can be excluded.")
+        return extra
+    with open(train_path, encoding="utf-8") as fp:
+        for line in fp:
+            if line.strip():
+                row = json.loads(line)
+                windows = row["relevant_windows"][1:]
+                if windows:
+                    key = (str(row["vid"]), "qid_" + str(row["qid"]))
+                    extra.setdefault(key, []).extend(windows)
+    return extra
+
+
+def repeated_query_spans(train_records, iv2_train_path=None):
+    """Index other annotated occurrences of the same query in a training video."""
+    extra = _iv2_alternates(iv2_train_path) if iv2_train_path is not None else {}
+    spans = {}
+    for record in train_records:
+        key = _query_key(record)
+        intervals = spans.setdefault(key, set())
+        intervals.add((int(record["s_ind"]), int(record["e_ind"])))
+        if extra:
+            for start, end in extra.get((record["vid"], record["qid"]), ()):
+                duration = record["duration"]
+                start, end = max(0., float(start)), min(duration, float(end))
+                if start < end:
+                    s, e, _ = time_to_index(start, end, record["v_len"], duration)
+                    intervals.add((int(s), int(e)))
+    return {key: intervals for key, intervals in spans.items() if len(intervals) > 1}
+
+
+def other_positive_mask(records, repeated, length):
+    """Exclude alternate positives from the negative pool, not from the encoder."""
+    if not repeated:
+        return None
+    mask = torch.zeros(len(records), length, dtype=torch.bool)
+    for row, record in enumerate(records):
+        for start, end in repeated.get(_query_key(record), ()):
+            if (start, end) != (record["s_ind"], record["e_ind"]) and end >= start >= 0:
+                mask[row, start:end + 1] = True
+    return mask
+
 
 def get_saliency(s,e,length,max_n=2):
     if s>e:
