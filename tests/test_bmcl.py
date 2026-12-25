@@ -1,5 +1,9 @@
 """Synthetic BMCL math and runner regressions (no checkpoint/data needed)."""
+import pickle
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import torch
 
@@ -8,7 +12,7 @@ from model.bmcl import (
     iou_grid, expected_quality, quality_target, route_features, route_loss,
     mixture_log_scores, decode, decoded_ious,
 )
-from bmcl import evaluate, normalized_gt, video_split
+from bmcl import evaluate, normalized_gt, video_split, save_router, read_router_checkpoint
 
 
 def synthetic():
@@ -115,6 +119,37 @@ class TestBMCL(unittest.TestCase):
         self.assertTrue(torch.allclose(gt, torch.tensor([[0.25, 0.75]])))
         with self.assertRaises(ValueError):
             normalized_gt(r, torch.tensor([5]), torch.device("cpu"))
+
+
+    def test_router_checkpoint_metadata_roundtrip(self):
+        router = BMCLRouter(hidden_dim=8, dropout=0.1)
+        meta = {"format_version": 1, "routes": list(ROUTES), "dropout": 0.1,
+                "val_fraction": 0.1, "model_config": {"max_pos_len": 128}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "router.pt"
+            save_router(path, router, meta)
+            # Releases lacking weights_only altogether need explicit permission;
+            # where supported, the new format must load in restricted mode.
+            import inspect
+            trust = "weights_only" not in inspect.signature(torch.load).parameters
+            restored = read_router_checkpoint(path, trust=trust)
+            self.assertEqual(restored["dropout"], 0.1)
+            self.assertEqual(restored["model_config"], meta["model_config"])
+            self.assertEqual(restored["routes"], list(ROUTES))
+            for name, param in router.state_dict().items():
+                self.assertTrue(torch.equal(restored["router_state"][name], param))
+
+    def test_legacy_router_requires_explicit_trust(self):
+        error = pickle.UnpicklingError("Unsupported operand 71")
+        with mock.patch("bmcl.torch.load", side_effect=error) as loader:
+            with self.assertRaisesRegex(RuntimeError, "--trust-router-checkpoint"):
+                read_router_checkpoint("old.pt")
+            self.assertEqual(loader.call_count, 1)
+        legacy = {"format_version": 1, "dropout": 0.1, "router_state": {}}
+        with mock.patch("bmcl.torch.load", side_effect=[error, legacy]) as loader:
+            self.assertEqual(read_router_checkpoint("old.pt", trust=True), legacy)
+            self.assertTrue(loader.call_args_list[0][1]["weights_only"])
+            self.assertFalse(loader.call_args_list[-1][1]["weights_only"])
 
 
 if __name__ == "__main__":

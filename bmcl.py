@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import pickle
 import random
 import tempfile
 from types import SimpleNamespace
@@ -32,6 +33,8 @@ def parse_args():
     p.add_argument("--dataset-cache", help="optional exact processed dataset .pkl")
     p.add_argument("--save-dir", help="override configs.json processed dataset directory")
     p.add_argument("--router", help="router output (train) or input (test) .pt")
+    p.add_argument("--trust-router-checkpoint", action="store_true",
+                   help="allow legacy pickle loading only for a router you created/trust")
     p.add_argument("--split", choices=("train", "val", "test"), default=None,
                    help="oracle/test split (defaults: oracle=val, test=test)")
     p.add_argument("--device", default=None, help="e.g. cuda:0 or cpu")
@@ -73,6 +76,33 @@ def read_weights(path):
         return torch.load(path, map_location="cpu", weights_only=True)
     except TypeError:
         return torch.load(path, map_location="cpu")
+
+
+def read_router_checkpoint(path, trust=False):
+    """Prefer a restricted load; only opt in to legacy pickle for trusted files."""
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    except (pickle.UnpicklingError, TypeError) as exc:
+        if not trust:
+            raise RuntimeError(
+                "This PyTorch version cannot safely deserialize the router checkpoint. "
+                "If you generated this file yourself or trust its source, rerun with "
+                "--trust-router-checkpoint. Do not use that option for unknown files."
+            ) from exc
+        print("Loading explicitly trusted legacy router checkpoint.", flush=True)
+        try:
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+        except TypeError:
+            payload = torch.load(path, map_location="cpu")
+    if not isinstance(payload, dict):
+        raise ValueError("router checkpoint must be a dictionary")
+    if "metadata_json" in payload:
+        # JSON avoids float opcodes unsupported by older weights-only unpicklers.
+        meta = json.loads(payload["metadata_json"])
+        if not isinstance(meta, dict) or "router_state" in meta or "router_state" not in payload:
+            raise ValueError("invalid router metadata/state")
+        return dict(meta, router_state=payload["router_state"])
+    return payload
 
 
 def sha256_file(path):
@@ -319,7 +349,7 @@ def save_router(path, router, meta):
         tmp = Path(f.name)
     try:
         with tmp.open("wb") as f:
-            torch.save(dict(meta, router_state=state), f)
+            torch.save({"metadata_json": json.dumps(meta), "router_state": state}, f)
         os.replace(tmp, target)
     finally:
         if tmp.exists():
@@ -342,7 +372,7 @@ def main():
                         or (args.router and Path(args.report).resolve() == Path(args.router).resolve())):
         raise ValueError("report must have a separate output path")
     configs = load_config(args)
-    saved = read_weights(args.router) if args.mode == "test" else None
+    saved = read_router_checkpoint(args.router, args.trust_router_checkpoint) if args.mode == "test" else None
     base_hash = sha256_file(base) if args.mode != "oracle" else None
     identity = {"task": configs.task, "visual_features": configs.visual_features,
                 "max_pos_len": configs.max_pos_len}
