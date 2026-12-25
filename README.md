@@ -86,5 +86,8 @@ python main.py --task <charades|activitynet|charadesAM> --mode test --gpu_idx <G
 
 Change the config `model_name` in `main.py` to the model_name of `your checkpoint`.
 
+## DSS-inspired Debiased Modality Importance Learning (DMIL)
 
+See [DMIL.md](DMIL.md) for optional MDA/CCS training, commands, diagnostics,
+and tests on `gaussian-cdlv2`. Both options are disabled by default.
 

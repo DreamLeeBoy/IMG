@@ -7,6 +7,7 @@ import torch.nn as nn
 from tqdm import tqdm
 from model.IMGNet import IMGNet,IMGNet4VLM, build_optimizer_and_scheduler
 from model.losses import gaussian_cdl_loss, uniform_cdl_loss
+from model.dmil import DMILSelector, compute_dmil_loss
 from util.data_util import load_i3d_video_features,load_internvideo_features,load_video_clip_sf_features, save_json, load_json, load_audio_features,fix_json
 from util.data_gen import gen_or_load_dataset
 from util.data_gen_iv2 import gen_or_load_dataset_iv2
@@ -30,6 +31,23 @@ parser.add_argument('--cdl_type', choices=('uniform', 'gaussian'), default='unif
                     help='CDL target construction: uniform (default) or gaussian')
 parser.add_argument('--gaussian_sigma', type=float, default=None,
                     help='fixed global Gaussian bandwidth; required when gaussian CDL is enabled')
+# DSS-inspired, training-only modality importance calibration; default OFF.
+parser.add_argument('--dmil_mda', action='store_true',
+                    help='enable marginal distribution adjustment for audio importance pseudo-labels')
+parser.add_argument('--dmil_alpha', type=float, default=0.5,
+                    help='MDA strength in [0,1]; 1 is full DSS-style correction')
+parser.add_argument('--dmil_momentum', type=float, default=0.99,
+                    help='EMA of raw visual/audio reliability probabilities')
+parser.add_argument('--dmil_warmup_epochs', type=int, default=5,
+                    help='epochs to collect statistics before MDA/CCS affect training')
+parser.add_argument('--dmil_ccs', action='store_true',
+                    help='enable CCS-inspired protection of improving but suppressed audio samples')
+parser.add_argument('--dmil_ccs_significance', type=float, default=0.1,
+                    help='one-sided Mann-Kendall test significance level')
+parser.add_argument('--dmil_ccs_min_history', type=int, default=5,
+                    help='minimum previous epoch observations for a CCS decision')
+parser.add_argument('--dmil_ccs_window', type=int, default=10,
+                    help='number of previous epochs to test; 0 uses all history')
 parser.add_argument('--test_path', type=str, default=None, help='the path of the trained model when testing')
 parser.add_argument("--save_predictions",type=str,default=None,help='the path to save predictions')
 
@@ -85,6 +103,20 @@ if configs.cdl_type == 'gaussian' and configs.w_cdl > 0.0:
         parser.error('--gaussian_sigma is required when --cdl_type gaussian and --w_cdl > 0')
     if not math.isfinite(configs.gaussian_sigma) or configs.gaussian_sigma <= 0.0:
         parser.error('--gaussian_sigma must be finite and greater than zero')
+
+if not math.isfinite(configs.dmil_alpha) or not 0.0 <= configs.dmil_alpha <= 1.0:
+    parser.error('--dmil_alpha must be in [0, 1]')
+if not math.isfinite(configs.dmil_momentum) or not 0.0 <= configs.dmil_momentum < 1.0:
+    parser.error('--dmil_momentum must be in [0, 1)')
+if configs.dmil_warmup_epochs < 0:
+    parser.error('--dmil_warmup_epochs must be non-negative')
+if not 0.0 < configs.dmil_ccs_significance < 0.5:
+    parser.error('--dmil_ccs_significance must be in (0, 0.5)')
+if configs.dmil_ccs_min_history < 3:
+    parser.error('--dmil_ccs_min_history must be at least 3')
+if configs.dmil_ccs_window < 0 or (configs.dmil_ccs_window and
+                                 configs.dmil_ccs_window < configs.dmil_ccs_min_history):
+    parser.error('--dmil_ccs_window must be 0 or >= --dmil_ccs_min_history')
 
 # One fixed bandwidth is shared across all videos, branches, and Start/End heads.
 cdl_loss_fn = (
@@ -199,6 +231,25 @@ if configs.mode.lower() == 'train':
     else:
         model = IMGNet4VLM(configs=configs, word_vectors=dataset['word_vector']).to(device)
     optimizer, scheduler = build_optimizer_and_scheduler(model, configs=configs) # warm_up and weight_reduce are related to num_train_steps
+    # DMIL is training-only: its state never enters model.state_dict().
+    # With both switches off (or MDA alpha=0 and CCS off), call the exact
+    # original IMG loss, preserving the baseline and old checkpoints.
+    dmil = None
+    if (configs.dmil_mda and configs.dmil_alpha > 0.0) or configs.dmil_ccs:
+        dmil = DMILSelector(
+            epochs=configs.epochs,
+            alpha=configs.dmil_alpha if configs.dmil_mda else 0.0,
+            momentum=configs.dmil_momentum,
+            warmup_epochs=configs.dmil_warmup_epochs,
+            ccs=configs.dmil_ccs,
+            sample_ids=([r['sample_id'] for r in dataset['train_set']]
+                        if configs.dmil_ccs else None),
+            ccs_significance=configs.dmil_ccs_significance,
+            ccs_min_history=configs.dmil_ccs_min_history,
+            ccs_window=configs.dmil_ccs_window)
+        print('DMIL: MDA=%s alpha=%.3f CCS=%s warmup_epochs=%d' %
+              (configs.dmil_mda, dmil.alpha, configs.dmil_ccs,
+               configs.dmil_warmup_epochs), flush=True)
     # start training
     best_r1i7 = -1.0
     score_writer = open(os.path.join(model_dir, "eval_results.txt"), mode="w", encoding="utf-8")
@@ -210,6 +261,8 @@ if configs.mode.lower() == 'train':
 
     for epoch in range(configs.epochs):
         model.train()
+        if dmil is not None:
+            dmil.reset_epoch_stats()
         sum_ga_loss=0
         sum_av_loss=0
         sum_a_loss=0
@@ -224,7 +277,7 @@ if configs.mode.lower() == 'train':
             global_step += 1
             
             
-            _ , vfeats, vfeat_lens, afeats,tfeats, tfeat_lens,  word_ids, char_ids, s_labels, e_labels,h_labels,pos,neg = data
+            records, vfeats, vfeat_lens, afeats,tfeats, tfeat_lens,  word_ids, char_ids, s_labels, e_labels,h_labels,pos,neg = data
             # prepare features
             vfeats, vfeat_lens = vfeats.to(device), vfeat_lens.to(device)
             afeats= afeats.to(device)
@@ -266,7 +319,13 @@ if configs.mode.lower() == 'train':
             sum_av_loss+=loc_loss_av.mean().item()
 
    
-            ga_loss,labela,boola = model.compute_ga_loss(loc_loss_a.detach(),loc_loss_v.detach(),param_a,configs.our_loss_th,configs.tmp)
+            if dmil is None:
+                ga_loss,labela,boola = model.compute_ga_loss(loc_loss_a.detach(),loc_loss_v.detach(),param_a,configs.our_loss_th,configs.tmp)
+            else:
+                sample_ids = [r['sample_id'] for r in records] if configs.dmil_ccs else None
+                ga_loss,labela,boola = compute_dmil_loss(
+                    dmil, loc_loss_a, loc_loss_v, param_a,
+                    configs.our_loss_th, configs.tmp, epoch, sample_ids)
 
             valid=torch.sum(boola)
 
@@ -337,6 +396,18 @@ if configs.mode.lower() == 'train':
                     filter_checkpoints(model_dir, suffix='t7', max_to_keep=3)
                 model.train()          
 
+        if dmil is not None:
+            dmil_metrics = dmil.epoch_metrics()
+            for name, value in dmil_metrics.items():
+                tb_writer.add_scalar('dmil/' + name, value, epoch)
+            print('DMIL epoch %03d: raw_a=%.4f calibrated_a=%.4f prior_a=%.4f '
+                  'raw_keep=%.4f mda_keep=%.4f final_keep=%.4f ccs_protected=%d' %
+                  (epoch + 1, dmil_metrics['raw_audio_mean'],
+                   dmil_metrics['calibrated_audio_mean'], dmil_metrics['prior_audio'],
+                   dmil_metrics['raw_audio_keep_rate'], dmil_metrics['mda_audio_keep_rate'],
+                   dmil_metrics['audio_keep_rate'], dmil_metrics['ccs_protected_count']),
+                  flush=True)
+
     score_writer.close()
     score_writera.close()
     score_writerv.close()
@@ -358,3 +429,4 @@ elif configs.mode.lower() == 'test':
     print("\x1b[1;31m" + "Rank@1, IoU=0.5:\t{:.2f}".format(r1i5) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "Rank@1, IoU=0.7:\t{:.2f}".format(r1i7) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "{}:\t{:.2f}".format("mean IoU".ljust(15), mi) + "\x1b[0m", flush=True)
+
