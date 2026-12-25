@@ -1,3 +1,60 @@
+# gaussian-test: region-supervised cross-attention predictor
+
+This branch replaces the original `ConditionedPredictor` start/end classifiers.
+All three branches (AV, V, A) use their time-aligned features as queries and
+`querya_features` as text keys, with distinct temporal and text masks.
+
+## Training and decoding
+
+- Raw predictor attention scores have shape `[B, H, T, Q]`. Each valid head,
+  time and text cell inside the inclusive ground-truth interval is supervised
+  with target 1; valid cells outside are target 0. Use masked
+  `BCEWithLogitsLoss`, averaging per sample. Padding never enters the loss.
+- There are no learned Start/End heads. The old boundary CE, Gaussian/Uniform
+  CDL and boundary KD objectives are not used. IMG's existing saliency and
+  importance-aware audio weighting/GA loss remain enabled. `--w_cdl` and
+  `--kl_lamb` must both be 0; older Gaussian-CDL grid scripts are not suitable
+  for this branch.
+- At inference, compute a softmax along the valid **time axis** for each
+  head and text token, then average over heads and valid text tokens. For a
+  video of N valid frames, the anchor A is the mean of the original temporal
+  indices of all frames with P(t) > 1/N. If no frame exceeds that threshold,
+  use the mean index of the valid frames.
+- Left candidates are t <= floor(A); right candidates are t >= ceil(A). An
+  integral anchor belongs to both sides (including the single-frame case).
+  For example, one-based frames 1 and 4 above threshold in a five-frame video
+  yield A = 2.5, left [1,2] and right [3,4,5].
+- Each side scores every split b by the two-anchor cosine sum
+  `sum_{i=2..b} cos(v_1,v_i) + sum_{j=b+1..n} cos(v_n,v_j)` on that side.
+  `v_i` is the unnormalized raw attention-score row, with all heads and valid
+  text positions flattened. The first argmax on each side is the predicted
+  boundary (no extra +/-1 offset). Zero-vector cosines are treated as zero.
+- The training target is applied to `sigmoid(scores)` by BCE; raw logits are
+  not forced to equal 0/1 or to be exactly identical. The cosine decoder uses
+  raw scores. The anchor decoder is not a differentiable training objective.
+
+Run with a separate default model name (`IMG_AttentionRegion`), so prior
+checkpoints are not overwritten. Old checkpoints cannot be loaded strictly
+into the new predictor; train a new model first.
+
+```bash
+python main.py --task charades --visual_features i3d --mode train --gpu_idx 0
+python main.py --task charades --visual_features i3d --mode test --gpu_idx 0
+python -m unittest tests.test_attention_region
+```
+
+The original data splits and model-selection protocol are unchanged; in
+particular, the existing training routine evaluates on `test_loader` and
+selects checkpoints using its score. Establish a separate validation split
+before using this protocol for an unbiased final test result.
+
+---
+
+## Legacy instructions for the original branches
+
+The following historical commands describe the old predictor/CDL code, not
+`gaussian-test`.
+
 <div align="center">
 cd /data/IMG_rebuild
 
@@ -85,6 +142,7 @@ python main.py --task <charades|activitynet|charadesAM> --mode test --gpu_idx <G
 ```
 
 Change the config `model_name` in `main.py` to the model_name of `your checkpoint`.
+
 
 
 

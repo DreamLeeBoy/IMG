@@ -9,6 +9,7 @@ from torch.autograd import Variable
 from tqdm import tqdm
 from torch.nn.utils.rnn import pack_padded_sequence,pad_packed_sequence
 import numpy as np
+from model.attention_region import decode_attention_boundaries
 def spatial_broadcast(slots, max_pos_len):
   """Broadcast slot features to a 2D grid and collapse slot dimension."""
   # `slots` has shape: [batch_size, num_slots, slot_size].
@@ -898,85 +899,47 @@ class PConditionedPredictor(nn.Module):
         return KD_loss
 
 class ConditionedPredictor(nn.Module):
+    """Cross-modal, region-supervised multi-head attention predictor.
+
+    Only Q/K projections are needed: the attention score matrix itself is
+    the prediction representation. There is no learned Start/End head, no
+    value projection and no unused output projection in this predictor.
+    """
     def __init__(self, dim, num_heads, max_pos_len, drop_rate=0.0):
-        super(ConditionedPredictor, self).__init__()  
-        # self.encoder1 = nn.GRU( dim,dim//2,num_layers=3,batch_first=True,bidirectional=True)
-        self.encoder = FeatureEncoder(dim=dim, num_heads=num_heads, kernel_size=7, num_layers=4,
-                                          max_pos_len=max_pos_len, drop_rate=drop_rate)
+        super(ConditionedPredictor, self).__init__()
+        if num_heads <= 0 or dim % num_heads != 0:
+            raise ValueError('dim must be divisible by a positive num_heads')
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.query_norm = nn.LayerNorm(dim, eps=1e-6)
+        self.key_norm = nn.LayerNorm(dim, eps=1e-6)
+        self.query = Conv1D(in_dim=dim, out_dim=dim, kernel_size=1)
+        self.key = Conv1D(in_dim=dim, out_dim=dim, kernel_size=1)
+        self.dropout = nn.Dropout(p=drop_rate)
 
-        self.start_layer_norm = nn.LayerNorm(dim, eps=1e-6)
-        self.end_layer_norm = nn.LayerNorm(dim, eps=1e-6)
+    def _heads(self, features):
+        batch, length, _ = features.shape
+        return features.reshape(batch, length, self.num_heads, self.head_dim).transpose(1, 2)
 
-        self.start_block = nn.Sequential(
-            Conv1D(in_dim=2 * dim, out_dim=dim, kernel_size=1, stride=1, padding=0, bias=True),
-            nn.ReLU(),
-            Conv1D(in_dim=dim, out_dim=1, kernel_size=1, stride=1, padding=0, bias=True)
-        )
-        self.end_block = nn.Sequential(
-            Conv1D(in_dim=2 * dim, out_dim=dim, kernel_size=1, stride=1, padding=0, bias=True),
-            nn.ReLU(),
-            Conv1D(in_dim=dim, out_dim=1, kernel_size=1, stride=1, padding=0, bias=True)
-        )
+    def attention_scores(self, temporal_features, text_features):
+        q = self._heads(self.query(self.dropout(self.query_norm(temporal_features))))
+        k = self._heads(self.key(self.dropout(self.key_norm(text_features))))
+        return torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(self.head_dim)
 
-    def forward(self, x, mask):
-
-
-        start_features = self.encoder(x, mask)
-        end_features = self.encoder(start_features, mask)
-        start_features = self.start_layer_norm(start_features)
-        end_features = self.end_layer_norm(end_features)
-        
-        start_features = self.start_block(torch.cat([start_features, x], dim=2))
-        end_features = self.end_block(torch.cat([end_features, x], dim=2))
-        start_logits = mask_logits(start_features.squeeze(2), mask=mask)
-        end_logits = mask_logits(end_features.squeeze(2), mask=mask)
-        return start_logits, end_logits
+    def forward(self, temporal_features, text_features, mask1, mask2, return_attention=False):
+        scores = self.attention_scores(temporal_features, text_features)
+        # During training, supervise raw logits with masked region BCE.
+        if return_attention:
+            return scores
+        # During inference, the two outputs are heuristic boundary candidate
+        # scores, not a pair of independently trained classification logits.
+        return decode_attention_boundaries(scores, mask1, mask2)
 
     @staticmethod
-    def extract_index(start_logits, end_logits):
-        start_prob = nn.Softmax(dim=1)(start_logits)
-        end_prob = nn.Softmax(dim=1)(end_logits)
-        outer = torch.matmul(start_prob.unsqueeze(dim=2), end_prob.unsqueeze(dim=1))
-        outer = torch.triu(outer, diagonal=0)
-        _, start_index = torch.max(torch.max(outer, dim=2)[0], dim=1)
-        _, end_index = torch.max(torch.max(outer, dim=1)[0], dim=1)
-        return start_index, end_index
-
-    @staticmethod
-    def compute_cross_entropy_loss(start_logits, end_logits, start_labels, end_labels):
-        start_loss = nn.CrossEntropyLoss(reduction='none')(start_logits, start_labels)
-        end_loss = nn.CrossEntropyLoss(reduction='none')(end_logits, end_labels)
-        return start_loss + end_loss
-
-    @staticmethod
-    def new_compute_distillation_loss(student_start, student_end,  teacher_start, teacher_end):
-        T = 2
-        KD_loss = 0
-        KD_loss += nn.KLDivLoss(reduction='none')(F.log_softmax(student_start/T, dim=1),
-                                F.softmax(teacher_start.detach()/T, dim=1)) * T * T 
-        
-        KD_loss += nn.KLDivLoss(reduction='none')(F.log_softmax(student_end/T, dim=1),
-                                F.softmax(teacher_end.detach()/T, dim=1)) * T * T
-
-    
-        return torch.sum(KD_loss,dim=-1)
-    @staticmethod
-    def new_compute_selective_distillation_loss(student_start, student_end,  teacher_start, teacher_end,matrix):
-        T = 2
-        KD_loss = 0
-        KD_loss += nn.KLDivLoss(reduction='none')(F.log_softmax(student_start/T, dim=1),
-                                F.softmax(teacher_start.detach()/T, dim=1)) * T * T 
-        
-        KD_loss += nn.KLDivLoss(reduction='none')(F.log_softmax(student_end/T, dim=1),
-                                F.softmax(teacher_end.detach()/T, dim=1)) * T * T
-        
-        KD_loss=torch.sum(KD_loss,dim=-1)
-
-        length=torch.sum(matrix)
-
-        KD_loss=torch.sum(KD_loss*matrix)/(length+1e-6)
-
-        return KD_loss
+    def extract_index(start_scores, end_scores):
+        # Each side has a disjoint (or shared-center) candidate range. Argmax
+        # deterministically chooses the first index on ties.
+        return start_scores.argmax(dim=1), end_scores.argmax(dim=1)
 
 class LocalAudioFusion(nn.Module):
     def __init__(self, dim,num_heads,  drop_rate=0.0):
@@ -1168,4 +1131,5 @@ class MultiScaleFusion2(nn.Module):
         f=pad_packed_sequence(f,batch_first=True)[0]
         # f=self.fusion(f)
         return f
+
 

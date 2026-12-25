@@ -1,18 +1,16 @@
 import os
 import argparse
-import math
-from functools import partial
 import torch
 import torch.nn as nn
 from tqdm import tqdm
 from model.IMGNet import IMGNet,IMGNet4VLM, build_optimizer_and_scheduler
-from model.losses import gaussian_cdl_loss, uniform_cdl_loss
+from model.attention_region import region_attention_loss
 from util.data_util import load_i3d_video_features,load_internvideo_features,load_video_clip_sf_features, save_json, load_json, load_audio_features,fix_json
 from util.data_gen import gen_or_load_dataset
 from util.data_gen_iv2 import gen_or_load_dataset_iv2
 from util.data_loader import get_train_loader, get_test_loader
 from util.runner_utils import set_th_config, convert_length_to_mask, eval_test, filter_checkpoints, \
-    get_last_checkpoint, grader
+    get_last_checkpoint
 import numpy as np
 import faulthandler
 from IPython import embed
@@ -25,11 +23,11 @@ parser = argparse.ArgumentParser()
 
 parser.add_argument('--lamb', type=float, default=1, help='the lambda in loss function')
 parser.add_argument('--w_cdl', type=float, default=0.0,
-                    help='weight of Complementary Dissimilarity Loss (0 disables CDL)')
+                    help='legacy option: must be 0 for the region-attention predictor')
 parser.add_argument('--cdl_type', choices=('uniform', 'gaussian'), default='uniform',
-                    help='CDL target construction: uniform (default) or gaussian')
+                    help='legacy CDL option (unused with region attention)')
 parser.add_argument('--gaussian_sigma', type=float, default=None,
-                    help='fixed global Gaussian bandwidth; required when gaussian CDL is enabled')
+                    help='legacy CDL option (unused with region attention)')
 parser.add_argument('--test_path', type=str, default=None, help='the path of the trained model when testing')
 parser.add_argument("--save_predictions",type=str,default=None,help='the path to save predictions')
 
@@ -63,7 +61,7 @@ parser.add_argument("--clip_norm", type=float, default=1.0, help="gradient clip 
 parser.add_argument("--warmup_proportion", type=float, default=0.0, help="warmup proportion")
 parser.add_argument("--period", type=int, default=100, help="training loss print period")
 parser.add_argument('--model_dir', type=str, default='ckpt', help='path to save trained model weights')
-parser.add_argument('--model_name', type=str, default='IMG', help='model name')
+parser.add_argument('--model_name', type=str, default='IMG_AttentionRegion', help='model name')
 parser.add_argument('--suffix', type=str, default=None, help='set to the last `_xxx` in ckpt repo to eval results')
 parser.add_argument('--constractive', type=bool, default=False, help='consloss')
 parser.add_argument('--cons_lamb', type=float, default=1, help='consloss')
@@ -74,24 +72,15 @@ parser.add_argument('--our_loss_th', type=float, default=0.2, help='thershold')
 parser.add_argument('--tmp', type=float, default=3, help='temperture')
 parser.add_argument('--ia_lamb', type=int, default=5, help='Important-Aware lamb')
 parser.add_argument('--sa_lamb', type=float, default=0.5, help='saliency lamb')
-parser.add_argument('--kl_lamb', type=float, default=10, help='KD lamb')
+parser.add_argument('--kl_lamb', type=float, default=0, help='legacy boundary-KD weight: must be 0')
 parser.add_argument('--slot_layers', type=int, default=3, help='slotAtt layers')
 parser.add_argument('--max_n', type=int, default=2, help='saliency num')
 configs = parser.parse_args()
-if configs.w_cdl < 0.0:
-    parser.error('--w_cdl must be non-negative')
-if configs.cdl_type == 'gaussian' and configs.w_cdl > 0.0:
-    if configs.gaussian_sigma is None:
-        parser.error('--gaussian_sigma is required when --cdl_type gaussian and --w_cdl > 0')
-    if not math.isfinite(configs.gaussian_sigma) or configs.gaussian_sigma <= 0.0:
-        parser.error('--gaussian_sigma must be finite and greater than zero')
-
-# One fixed bandwidth is shared across all videos, branches, and Start/End heads.
-cdl_loss_fn = (
-    uniform_cdl_loss
-    if configs.cdl_type == 'uniform'
-    else partial(gaussian_cdl_loss, bandwidth=configs.gaussian_sigma)
-)
+if configs.w_cdl != 0.0:
+    parser.error('region-attention predictor replaces boundary CDL; use --w_cdl 0')
+if configs.kl_lamb != 0.0:
+    parser.error('region-attention predictor replaces boundary KD; use --kl_lamb 0')
+configs.predictor_type = 'cross_attention_region'
 
 if configs.task == 'charades' or configs.task == 'charadesAM':
     # I3D visual features
@@ -155,7 +144,6 @@ else:
 
 set_th_config(configs.seed)
 
-exp_up=ExpUp(num_loops=configs.warm_epoch)
 p_up=ExpUp(num_loops=10)
 
 if configs.visual_features=="iv2":
@@ -191,7 +179,7 @@ model_dir = os.path.join(home_dir, "model")
 if configs.mode.lower() == 'train':
     if not os.path.exists(model_dir):
         os.makedirs(model_dir)
-    eval_period = num_train_batches // 2
+    eval_period = max(1, num_train_batches // 2)
     save_json(vars(configs), os.path.join(model_dir, 'configs.json'), sort_keys=True, save_pretty=True)
     # build model
     if text_features==None:
@@ -214,10 +202,7 @@ if configs.mode.lower() == 'train':
         sum_av_loss=0
         sum_a_loss=0
         sum_v_loss=0
-        sum_kl_loss=0
-        sum_cdl_loss=0
         sum_valid=0
-        warm = exp_up.get_value(epoch)
         p_warm = p_up.get_value(epoch)
         for data in tqdm(train_loader, total=num_train_batches, desc='Epoch %3d / %3d' % (epoch + 1, configs.epochs)):
             # len(train_loader) batches
@@ -235,31 +220,24 @@ if configs.mode.lower() == 'train':
             # generate mask
             query_mask = (torch.zeros_like(word_ids) != word_ids).float().to(device)
             video_mask = convert_length_to_mask(vfeat_lens).to(device)
-            # compute logits
-            if tfeats!=None:
+            # Region attention is supervised directly; no boundary CE heads.
+            if tfeats is not None:
                 tfeats, tfeat_lens = tfeats.to(device), tfeat_lens.to(device)
                 text_mask = convert_length_to_mask(tfeat_lens).to(device)
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a = \
-                    model(vfeats, video_mask, afeats,tfeats, text_mask,p_warm)
+                attention_av, attention_v, attention_a, v_score, a_score, av_score, param_a = \
+                    model(vfeats, video_mask, afeats, tfeats, text_mask, p_warm, return_attention=True)
             else:
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a = \
-                    model(word_ids, char_ids, vfeats, video_mask, afeats, query_mask,p_warm)
+                text_mask = query_mask
+                attention_av, attention_v, attention_a, v_score, a_score, av_score, param_a = \
+                    model(word_ids, char_ids, vfeats, video_mask, afeats, query_mask, p_warm, return_attention=True)
 
-            loc_loss_av = model.compute_loss(start_logits_av, end_logits_av, s_labels, e_labels)
-            loc_loss_v = model.compute_loss(start_logits_v, end_logits_v, s_labels, e_labels)
-            loc_loss_a = model.compute_loss(start_logits_a, end_logits_a, s_labels, e_labels)
-
+            loc_loss_av = region_attention_loss(attention_av, s_labels, e_labels, video_mask, text_mask)
+            loc_loss_v = region_attention_loss(attention_v, s_labels, e_labels, video_mask, text_mask)
+            loc_loss_a = region_attention_loss(attention_a, s_labels, e_labels, video_mask, text_mask)
 
             vs_loss = model.compute_score_loss(v_score,pos,neg)
             as_loss = model.compute_score_loss(a_score,pos,neg)
             avs_loss = model.compute_score_loss(av_score,pos,neg)
-
-            kl_loss1 = model.compute_distill_loss(start_logits_a, end_logits_a,start_logits_av, end_logits_av)
-            kl_loss2 = model.compute_distill_loss(start_logits_v, end_logits_v,start_logits_av, end_logits_av)
-
-            sum_kl_loss+=kl_loss1.mean().item()+kl_loss2.mean().item()
-
-
 
             sum_v_loss+=loc_loss_v.mean().item()
             sum_a_loss+=loc_loss_a.mean().item()
@@ -272,34 +250,9 @@ if configs.mode.lower() == 'train':
 
             sum_valid=sum_valid+labela.shape[0]-valid
 
-            total_loss =  loc_loss_av.mean()+ loc_loss_v.mean() + torch.sum(boola*loc_loss_a)/(valid+1e-6) # location loss
-
-            # CDL is applied to every valid temporal class (excluding the GT index).
-            # The target construction is selected by --cdl_type. Padded positions
-            # are excluded; Audio retains IMG's original importance-aware boola weighting.
-            if configs.w_cdl > 0.0:
-                cdl_loss_av = (
-                    cdl_loss_fn(start_logits_av, s_labels, video_mask)
-                    + cdl_loss_fn(end_logits_av, e_labels, video_mask)
-                )
-                cdl_loss_v = (
-                    cdl_loss_fn(start_logits_v, s_labels, video_mask)
-                    + cdl_loss_fn(end_logits_v, e_labels, video_mask)
-                )
-                cdl_loss_a = (
-                    cdl_loss_fn(start_logits_a, s_labels, video_mask)
-                    + cdl_loss_fn(end_logits_a, e_labels, video_mask)
-                )
-                cdl_loss = (
-                    cdl_loss_av.mean()
-                    + cdl_loss_v.mean()
-                    + torch.sum(boola * cdl_loss_a) / (valid + 1e-6)
-                )
-                total_loss += configs.w_cdl * cdl_loss
-                sum_cdl_loss += cdl_loss.detach().item()
+            total_loss =  loc_loss_av.mean()+ loc_loss_v.mean() + torch.sum(boola*loc_loss_a)/(valid+1e-6) # region attention BCE
 
             total_loss += configs.sa_lamb * (torch.sum(boola*as_loss)+avs_loss.sum()+vs_loss.sum())  # saliency loss
-            total_loss += configs.kl_lamb * warm *(torch.sum(boola*kl_loss1)/(valid+1e-6)+kl_loss2.mean()) # kl loss
             total_loss += configs.ia_lamb * ga_loss             # Importantn-Aware Module loss 
             optimizer.zero_grad()
             total_loss.backward()
@@ -311,11 +264,9 @@ if configs.mode.lower() == 'train':
             
             if global_step % eval_period == 0 or global_step % num_train_batches == 0:
                 if global_step % num_train_batches == 0:
-                    tb_writer.add_scalar('av loss',sum_av_loss/num_train_batches,epoch)
-                    tb_writer.add_scalar('v loss',sum_v_loss/num_train_batches,epoch)
-                    tb_writer.add_scalar('a loss',sum_a_loss/num_train_batches,epoch)
-                    tb_writer.add_scalar('kl loss',sum_kl_loss/num_train_batches,epoch)
-                    tb_writer.add_scalar('cdl loss',sum_cdl_loss/num_train_batches,epoch)
+                    tb_writer.add_scalar('av region BCE',sum_av_loss/num_train_batches,epoch)
+                    tb_writer.add_scalar('v region BCE',sum_v_loss/num_train_batches,epoch)
+                    tb_writer.add_scalar('a region BCE',sum_a_loss/num_train_batches,epoch)
                     tb_writer.add_scalar('ga loss',sum_ga_loss/num_train_batches,epoch)
                 else:
                     eval_period+=num_train_batches
@@ -346,9 +297,12 @@ elif configs.mode.lower() == 'test':
     if not os.path.exists(model_dir):
         raise ValueError('No pre-trained weights exist')
     pre_configs = load_json(os.path.join(model_dir, "configs.json"))
+    if pre_configs.get('predictor_type') != 'cross_attention_region':
+        raise ValueError('checkpoint uses a different predictor; train the region-attention model first')
     parser.set_defaults(**pre_configs)
     configs = parser.parse_args()
-    model = IMGNet(configs=configs, word_vectors=dataset['word_vector']).to(device)
+    model_cls = IMGNet if text_features is None else IMGNet4VLM
+    model = model_cls(configs=configs, word_vectors=dataset['word_vector']).to(device)
     filename=get_last_checkpoint(model_dir)
     model.load_state_dict(torch.load(filename,map_location=device),strict=True)
     model.eval()
@@ -358,3 +312,4 @@ elif configs.mode.lower() == 'test':
     print("\x1b[1;31m" + "Rank@1, IoU=0.5:\t{:.2f}".format(r1i5) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "Rank@1, IoU=0.7:\t{:.2f}".format(r1i7) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "{}:\t{:.2f}".format("mean IoU".ljust(15), mi) + "\x1b[0m", flush=True)
+

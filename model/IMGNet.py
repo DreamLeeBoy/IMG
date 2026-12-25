@@ -88,7 +88,7 @@ class IMGNet(nn.Module):
                 m.reset_parameters()
         self.apply(init_weights)
 
-    def forward(self, word_ids, char_ids, video_features, va_mask, audio_features,q_mask,p_warm):
+    def forward(self, word_ids, char_ids, video_features, va_mask, audio_features,q_mask,p_warm, return_attention=False):
         #ENC
         video_features = self.video_affine(video_features)
         audio_features = self.audio_affine(audio_features)
@@ -128,13 +128,21 @@ class IMGNet(nn.Module):
         av_score=self.saliency_proj_av(fuse).squeeze(-1)
 
 
-        start_logits_av, end_logits_av = self.predictor_av(fuse, mask=va_mask)
-        start_logits_v, end_logits_v = self.predictor_v(vt_features, mask=va_mask)
-        start_logits_a, end_logits_a = self.predictor_a(at_features, mask=va_mask)
+        # All three predictors use the same audio-side encoded text query.
+        # mask1 covers time; mask2 must cover text, not the video sequence.
+        if return_attention:
+            attention_av = self.predictor_av(fuse, querya_features, mask1=va_mask, mask2=q_mask, return_attention=True)
+            attention_v = self.predictor_v(vt_features, querya_features, mask1=va_mask, mask2=q_mask, return_attention=True)
+            attention_a = self.predictor_a(at_features, querya_features, mask1=va_mask, mask2=q_mask, return_attention=True)
+            return attention_av, attention_v, attention_a, v_score, a_score, av_score, o_ap.squeeze(1).squeeze(-1)
+
+        start_logits_av, end_logits_av = self.predictor_av(fuse, querya_features, mask1=va_mask, mask2=q_mask)
+        start_logits_v, end_logits_v = self.predictor_v(vt_features, querya_features, mask1=va_mask, mask2=q_mask)
+        start_logits_a, end_logits_a = self.predictor_a(at_features, querya_features, mask1=va_mask, mask2=q_mask)
         return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1)
         
     def extract_index(self, start_logits, end_logits):
-        return self.predictor_v.extract_index(start_logits=start_logits, end_logits=end_logits)
+        return self.predictor_v.extract_index(start_logits, end_logits)
     
 
     def compute_ga_loss(self,v1,v2,p,th,tmp):
@@ -146,9 +154,6 @@ class IMGNet(nn.Module):
         return F.binary_cross_entropy(p,label),label,boola
 
 
-    def compute_loss(self, start_logits, end_logits, start_labels, end_labels):
-        return self.predictor_v.compute_cross_entropy_loss(start_logits=start_logits, end_logits=end_logits,
-                                                         start_labels=start_labels, end_labels=end_labels)
     def compute_highlight_loss(self, scores, labels, mask, epsilon=1e-12):
         labels = labels.type(torch.float32)
         loss_per_location = nn.BCELoss(reduction='none')(scores, labels)
@@ -157,12 +162,6 @@ class IMGNet(nn.Module):
         loss = torch.sum(loss_per_location * mask) / (torch.sum(mask) + epsilon)
         return loss,loss_per_location
     
-    def compute_distill_loss(self,student_start,student_end,teacher_start,teacher_end):
-        return self.predictor_v.new_compute_distillation_loss(student_start=student_start,student_end=student_end,teacher_start=teacher_start,teacher_end=teacher_end)
-
-    def compute_selective_distill_loss(self,student_start,student_end,teacher_start,teacher_end,matrix):
-        return self.predictor_v.new_compute_selective_distillation_loss(student_start=student_start,student_end=student_end,teacher_start=teacher_start,teacher_end=teacher_end,matrix=matrix)
-
     def compute_score_loss(self,scores,pos,neg,margin=0.2):
         num_pairs = pos.shape[1]
         batch_indices = torch.arange(len(scores)).to(scores.device)
@@ -184,23 +183,6 @@ class IMGNet(nn.Module):
         loss_saliency = torch.mean(torch.clamp(pos_scores  -  neg_scores  , min=0),dim=1)
         
         return loss_saliency
-    def compute_weighted_loss(self, start_logits, end_logits,
-        start_logits_v, end_logits_v,start_logits_av, end_logits_av, start_labels, end_labels, grades, rho_th, s_v_th):
-        rho, s_av, s_v = grades
-        start_loss_a = nn.CrossEntropyLoss(reduction='none')(start_logits, start_labels) # not need softmax
-        end_loss_a = nn.CrossEntropyLoss(reduction='none')(end_logits, end_labels)
-        start_loss_v = nn.CrossEntropyLoss(reduction='none')(start_logits_v, start_labels)
-        end_loss_v = nn.CrossEntropyLoss(reduction='none')(end_logits_v, end_labels)
-        start_loss_av = nn.CrossEntropyLoss(reduction='none')(start_logits_av, start_labels)
-        end_loss_av = nn.CrossEntropyLoss(reduction='none')(end_logits_av, end_labels)
-        mask = torch.ones(rho.shape).type_as(rho)
-        batch_size = rho.shape[0]
-        for i in range(batch_size):
-            if rho[i] < rho_th and s_v[i] > s_v_th:
-                mask[i] = 0.0
-        return ((start_loss_a + end_loss_a)*mask + (start_loss_v+end_loss_v)+ (start_loss_av+end_loss_av)).mean()
-
-
 class IMGNet4VLM(nn.Module):
     def __init__(self, configs, word_vectors):
         super(IMGNet4VLM, self).__init__()
@@ -258,7 +240,7 @@ class IMGNet4VLM(nn.Module):
                 m.reset_parameters()
         self.apply(init_weights)
 
-    def forward(self, video_features, va_mask, audio_features,text_features,q_mask,p_warm):
+    def forward(self, video_features, va_mask, audio_features,text_features,q_mask,p_warm, return_attention=False):
         #ENC
         video_features = self.video_affine(video_features)
         audio_features = self.audio_affine(audio_features)
@@ -298,13 +280,21 @@ class IMGNet4VLM(nn.Module):
         av_score=self.saliency_proj_av(fuse).squeeze(-1)
 
 
-        start_logits_av, end_logits_av = self.predictor_av(fuse, mask=va_mask)
-        start_logits_v, end_logits_v = self.predictor_v(vt_features, mask=va_mask)
-        start_logits_a, end_logits_a = self.predictor_a(at_features, mask=va_mask)
+        # All three predictors use the same audio-side encoded text query.
+        # mask1 covers time; mask2 must cover text, not the video sequence.
+        if return_attention:
+            attention_av = self.predictor_av(fuse, querya_features, mask1=va_mask, mask2=q_mask, return_attention=True)
+            attention_v = self.predictor_v(vt_features, querya_features, mask1=va_mask, mask2=q_mask, return_attention=True)
+            attention_a = self.predictor_a(at_features, querya_features, mask1=va_mask, mask2=q_mask, return_attention=True)
+            return attention_av, attention_v, attention_a, v_score, a_score, av_score, o_ap.squeeze(1).squeeze(-1)
+
+        start_logits_av, end_logits_av = self.predictor_av(fuse, querya_features, mask1=va_mask, mask2=q_mask)
+        start_logits_v, end_logits_v = self.predictor_v(vt_features, querya_features, mask1=va_mask, mask2=q_mask)
+        start_logits_a, end_logits_a = self.predictor_a(at_features, querya_features, mask1=va_mask, mask2=q_mask)
         return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1)
         
     def extract_index(self, start_logits, end_logits):
-        return self.predictor_v.extract_index(start_logits=start_logits, end_logits=end_logits)
+        return self.predictor_v.extract_index(start_logits, end_logits)
     
 
     def compute_ga_loss(self,v1,v2,p,th,tmp):
@@ -316,9 +306,6 @@ class IMGNet4VLM(nn.Module):
         return F.binary_cross_entropy(p,label),label,boola
 
 
-    def compute_loss(self, start_logits, end_logits, start_labels, end_labels):
-        return self.predictor_v.compute_cross_entropy_loss(start_logits=start_logits, end_logits=end_logits,
-                                                         start_labels=start_labels, end_labels=end_labels)
     def compute_highlight_loss(self, scores, labels, mask, epsilon=1e-12):
         labels = labels.type(torch.float32)
         loss_per_location = nn.BCELoss(reduction='none')(scores, labels)
@@ -327,12 +314,6 @@ class IMGNet4VLM(nn.Module):
         loss = torch.sum(loss_per_location * mask) / (torch.sum(mask) + epsilon)
         return loss,loss_per_location
     
-    def compute_distill_loss(self,student_start,student_end,teacher_start,teacher_end):
-        return self.predictor_v.new_compute_distillation_loss(student_start=student_start,student_end=student_end,teacher_start=teacher_start,teacher_end=teacher_end)
-
-    def compute_selective_distill_loss(self,student_start,student_end,teacher_start,teacher_end,matrix):
-        return self.predictor_v.new_compute_selective_distillation_loss(student_start=student_start,student_end=student_end,teacher_start=teacher_start,teacher_end=teacher_end,matrix=matrix)
-
     def compute_score_loss(self,scores,pos,neg,margin=0.2):
         num_pairs = pos.shape[1]
         batch_indices = torch.arange(len(scores)).to(scores.device)
@@ -354,18 +335,3 @@ class IMGNet4VLM(nn.Module):
         loss_saliency = torch.mean(torch.clamp(pos_scores  -  neg_scores  , min=0),dim=1)
         
         return loss_saliency
-    def compute_weighted_loss(self, start_logits, end_logits,
-        start_logits_v, end_logits_v,start_logits_av, end_logits_av, start_labels, end_labels, grades, rho_th, s_v_th):
-        rho, s_av, s_v = grades
-        start_loss_a = nn.CrossEntropyLoss(reduction='none')(start_logits, start_labels) # not need softmax
-        end_loss_a = nn.CrossEntropyLoss(reduction='none')(end_logits, end_labels)
-        start_loss_v = nn.CrossEntropyLoss(reduction='none')(start_logits_v, start_labels)
-        end_loss_v = nn.CrossEntropyLoss(reduction='none')(end_logits_v, end_labels)
-        start_loss_av = nn.CrossEntropyLoss(reduction='none')(start_logits_av, start_labels)
-        end_loss_av = nn.CrossEntropyLoss(reduction='none')(end_logits_av, end_labels)
-        mask = torch.ones(rho.shape).type_as(rho)
-        batch_size = rho.shape[0]
-        for i in range(batch_size):
-            if rho[i] < rho_th and s_v[i] > s_v_th:
-                mask[i] = 0.0
-        return ((start_loss_a + end_loss_a)*mask + (start_loss_v+end_loss_v)+ (start_loss_av+end_loss_av)).mean()
