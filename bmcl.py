@@ -313,10 +313,13 @@ def save_router(path, router, meta):
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     state = {k: v.detach().cpu() for k, v in router.state_dict().items()}
-    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".bmcl-", delete=False) as f:
+    # Older PyTorch zip writers reject dot-prefixed file paths. Use a normal
+    # temporary filename and a binary stream to keep saving compatible.
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix="bmcl-", suffix=".pt", delete=False) as f:
         tmp = Path(f.name)
     try:
-        torch.save(dict(meta, router_state=state), tmp)
+        with tmp.open("wb") as f:
+            torch.save(dict(meta, router_state=state), f)
         os.replace(tmp, target)
     finally:
         if tmp.exists():
