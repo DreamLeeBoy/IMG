@@ -88,7 +88,7 @@ class IMGNet(nn.Module):
                 m.reset_parameters()
         self.apply(init_weights)
 
-    def forward(self, word_ids, char_ids, video_features, va_mask, audio_features,q_mask,p_warm):
+    def forward(self, word_ids, char_ids, video_features, va_mask, audio_features,q_mask,p_warm, audio_probe=False):
         #ENC
         video_features = self.video_affine(video_features)
         audio_features = self.audio_affine(audio_features)
@@ -114,6 +114,10 @@ class IMGNet(nn.Module):
 
         at_features = self.cq_attentiona(audio_features, querya_features, va_mask, q_mask)
         at_features = self.cq_concata(at_features, querya_features, q_mask)
+        # Optional frozen training diagnostic; normal forward is unchanged.
+        if audio_probe:
+            start_a, end_a = self.predictor_a(at_features, mask=va_mask)
+            return at_features, start_a, end_a
 
 
         v_score=self.saliency_proj_v(vt_features).squeeze(-1)
@@ -258,7 +262,7 @@ class IMGNet4VLM(nn.Module):
                 m.reset_parameters()
         self.apply(init_weights)
 
-    def forward(self, video_features, va_mask, audio_features,text_features,q_mask,p_warm):
+    def forward(self, video_features, va_mask, audio_features,text_features,q_mask,p_warm, audio_probe=False):
         #ENC
         video_features = self.video_affine(video_features)
         audio_features = self.audio_affine(audio_features)
@@ -284,6 +288,10 @@ class IMGNet4VLM(nn.Module):
 
         at_features = self.cq_attentiona(audio_features, querya_features, va_mask, q_mask)
         at_features = self.cq_concata(at_features, querya_features, q_mask)
+        # Optional frozen training diagnostic; normal forward is unchanged.
+        if audio_probe:
+            start_a, end_a = self.predictor_a(at_features, mask=va_mask)
+            return at_features, start_a, end_a
 
 
         v_score=self.saliency_proj_v(vt_features).squeeze(-1)

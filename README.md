@@ -97,3 +97,9 @@ and tests on `gaussian-cdlv2`. Both options are disabled by default.
 See [DAAS.md](DAAS.md) for the optional difficulty-conditioned audio
 selection rule, Charades-IV2 training command, diagnostics and tests.
 DAAS is disabled by default and cannot be combined with DMIL MDA/CCS.
+
+## Epoch/batch loss calibration and late audio reselection
+
+See [AUDIO_RESELECT.md](AUDIO_RESELECT.md) for the optional
+NCAL-inspired training-only audio reselection, loss calibration, independent
+ablation switches, Charades-IV2 command, diagnostic logs and tests.

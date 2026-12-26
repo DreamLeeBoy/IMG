@@ -9,6 +9,8 @@ from model.IMGNet import IMGNet,IMGNet4VLM, build_optimizer_and_scheduler
 from model.losses import gaussian_cdl_loss, uniform_cdl_loss
 from model.dmil import DMILSelector, compute_dmil_loss
 from model.daas import DAASSelector, compute_daas_loss
+from model.audio_reselect import (AudioReselector, compute_reselection_loss,
+                                  exploration_loss, collect_train_snapshot)
 from util.data_util import load_i3d_video_features,load_internvideo_features,load_video_clip_sf_features, save_json, load_json, load_audio_features,fix_json
 from util.data_gen import gen_or_load_dataset
 from util.data_gen_iv2 import gen_or_load_dataset_iv2
@@ -62,6 +64,31 @@ parser.add_argument('--daas_warmup_epochs', type=int, default=5,
                     help='epochs of original IMG gating before DAAS calibration')
 parser.add_argument('--daas_min_group_size', type=int, default=32,
                     help='minimum previous-epoch group size for nonzero correction')
+# Independent mean-loss / NCAL-inspired experiments; both default OFF.
+parser.add_argument('--loss_calibration', action='store_true',
+                    help='enable previous-epoch and current-batch loss calibration')
+parser.add_argument('--loss_calibration_lambda', type=float, default=0.25)
+parser.add_argument('--loss_calibration_alpha', type=float, default=0.5)
+parser.add_argument('--loss_calibration_max_shift', type=float, default=1.0)
+parser.add_argument('--loss_calibration_warmup_epochs', type=int, default=5)
+parser.add_argument('--nc_reselect', action='store_true',
+                    help='enable late geometry/interval-fluctuation audio exploration')
+parser.add_argument('--nc_probe_start', type=int, default=20,
+                    help='first completed epoch for a frozen TRAIN snapshot (1-based)')
+parser.add_argument('--nc_probe_every', type=int, default=5)
+parser.add_argument('--nc_explore_start', type=int, default=40,
+                    help='earliest completed epoch that can schedule exploration for the next epoch')
+parser.add_argument('--nc_history', type=int, default=4)
+parser.add_argument('--nc_stability_window', type=int, default=3)
+parser.add_argument('--nc_stability_tol', type=float, default=0.2)
+parser.add_argument('--nc_min_separation', type=float, default=0.05)
+parser.add_argument('--nc_min_reference', type=int, default=32)
+parser.add_argument('--nc_probe_fraction', type=float, default=0.05,
+                    help='maximum fraction of currently rejected samples scheduled per snapshot')
+parser.add_argument('--nc_rotation_fraction', type=float, default=0.2,
+                    help='fraction of the exploration budget reserved for longest-waiting samples')
+parser.add_argument('--nc_explore_weight', type=float, default=0.1,
+                    help='weight of extra audio CE mean over the entire batch')
 parser.add_argument('--test_path', type=str, default=None, help='the path of the trained model when testing')
 parser.add_argument("--save_predictions",type=str,default=None,help='the path to save predictions')
 
@@ -140,6 +167,26 @@ if not math.isfinite(configs.daas_alpha) or not 0.0 <= configs.daas_alpha <= 1.0
     parser.error('--daas_alpha must be in [0, 1]')
 if not math.isfinite(configs.daas_max_shift) or configs.daas_max_shift < 0.0:
     parser.error('--daas_max_shift must be finite and non-negative')
+
+if (configs.loss_calibration or configs.nc_reselect) and (
+        configs.daas or configs.dmil_mda or configs.dmil_ccs):
+    parser.error('loss_calibration/nc_reselect are independent of DAAS, MDA and CCS')
+if (not math.isfinite(configs.loss_calibration_lambda) or
+        not 0 <= configs.loss_calibration_lambda <= 1 or
+        not math.isfinite(configs.loss_calibration_alpha) or
+        not 0 <= configs.loss_calibration_alpha <= 1 or
+        not math.isfinite(configs.loss_calibration_max_shift) or
+        configs.loss_calibration_max_shift < 0 or configs.loss_calibration_warmup_epochs < 0):
+    parser.error('invalid loss calibration settings')
+if (configs.nc_probe_start < 1 or configs.nc_probe_every < 1 or
+        configs.nc_explore_start < configs.nc_probe_start or configs.nc_history < 2 or
+        configs.nc_stability_window < 2 or configs.nc_min_reference < 2 or
+        not math.isfinite(configs.nc_stability_tol) or configs.nc_stability_tol < 0 or
+        not math.isfinite(configs.nc_min_separation) or not 0 <= configs.nc_min_separation <= 2 or
+        not math.isfinite(configs.nc_probe_fraction) or not 0 < configs.nc_probe_fraction <= 1 or
+        not math.isfinite(configs.nc_rotation_fraction) or not 0 <= configs.nc_rotation_fraction <= 1 or
+        not math.isfinite(configs.nc_explore_weight) or not 0 < configs.nc_explore_weight <= 1):
+    parser.error('invalid geometry/late exploration settings')
 
 # One fixed bandwidth is shared across all videos, branches, and Start/End heads.
 cdl_loss_fn = (
@@ -282,6 +329,33 @@ if configs.mode.lower() == 'train':
         print('DAAS: groups=%d alpha=%.3f max_shift=%.3f warmup_epochs=%d min_group_size=%d' %
               (daas.groups, daas.alpha, daas.max_shift, daas.warmup_epochs,
                daas.min_group_size), flush=True)
+    reselector, nc_train_loader = None, None
+    if configs.loss_calibration or configs.nc_reselect:
+        reselector = AudioReselector(
+            [r['sample_id'] for r in dataset['train_set']],
+            calibration=configs.loss_calibration, explore=configs.nc_reselect,
+            mix=configs.loss_calibration_lambda, alpha=configs.loss_calibration_alpha,
+            max_shift=configs.loss_calibration_max_shift,
+            warmup_epochs=configs.loss_calibration_warmup_epochs,
+            probe_start=configs.nc_probe_start, probe_every=configs.nc_probe_every,
+            explore_start=configs.nc_explore_start, history=configs.nc_history,
+            stability_window=configs.nc_stability_window,
+            stability_tol=configs.nc_stability_tol, min_separation=configs.nc_min_separation,
+            min_reference=configs.nc_min_reference, fraction=configs.nc_probe_fraction,
+            rotation_fraction=configs.nc_rotation_fraction)
+        if configs.nc_reselect:
+            # Deliberately evaluate the original TRAIN split only, in stable order.
+            nc_train_loader = get_test_loader(
+                dataset=dataset['train_set'], video_features=visual_features,
+                audio_features=audio_features, text_features=text_features, configs=configs)
+        print('Audio reselection: calibration=%s nc_reselect=%s lambda=%.3f alpha=%.3f '
+              'max_shift=%.3f warmup=%d probe_start=%d every=%d explore_start=%d '
+              'history=%d stability_window=%d fraction=%.3f rotation=%.3f explore_weight=%.3f' %
+              (configs.loss_calibration, configs.nc_reselect, reselector.mix, reselector.alpha,
+               reselector.max_shift, reselector.warmup_epochs, reselector.probe_start,
+               reselector.probe_every, reselector.explore_start, configs.nc_history,
+               reselector.stability_window, reselector.fraction, reselector.rotation_fraction,
+               configs.nc_explore_weight), flush=True)
     # start training
     best_r1i7 = -1.0
     score_writer = open(os.path.join(model_dir, "eval_results.txt"), mode="w", encoding="utf-8")
@@ -297,6 +371,9 @@ if configs.mode.lower() == 'train':
             dmil.reset_epoch_stats()
         if daas is not None:
             daas.begin_epoch(epoch)
+        if reselector is not None:
+            reselector.begin_epoch(epoch + 1)
+        sum_explore_loss = 0.0
         sum_ga_loss=0
         sum_av_loss=0
         sum_a_loss=0
@@ -353,7 +430,11 @@ if configs.mode.lower() == 'train':
             sum_av_loss+=loc_loss_av.mean().item()
 
    
-            if daas is not None:
+            if reselector is not None:
+                ga_loss,labela,boola,trial = compute_reselection_loss(
+                    reselector, loc_loss_a, loc_loss_v, param_a,
+                    configs.our_loss_th, configs.tmp, [r['sample_id'] for r in records])
+            elif daas is not None:
                 ga_loss,labela,boola = compute_daas_loss(
                     daas, loc_loss_a, loc_loss_v, param_a, video_mask,
                     configs.our_loss_th, configs.tmp)
@@ -370,6 +451,13 @@ if configs.mode.lower() == 'train':
             sum_valid=sum_valid+labela.shape[0]-valid
 
             total_loss =  loc_loss_av.mean()+ loc_loss_v.mean() + torch.sum(boola*loc_loss_a)/(valid+1e-6) # location loss
+
+            if reselector is not None and configs.nc_reselect:
+                # Only localization CE gets the probe term. Keep the original
+                # normal boola for audio CDL, saliency and distillation below.
+                probe_loss = exploration_loss(loc_loss_a, trial, configs.nc_explore_weight)
+                total_loss += probe_loss
+                sum_explore_loss += probe_loss.detach().item()
 
             # CDL is applied to every valid temporal class (excluding the GT index).
             # The target construction is selected by --cdl_type. Padded positions
@@ -470,6 +558,45 @@ if configs.mode.lower() == 'train':
                            group['raw_keep'], group['keep']), flush=True)
                     for name in ('shift', 'raw_keep', 'keep', 'count'):
                         tb_writer.add_scalar('daas/group_%d/%s' % (k, name), group[name], epoch)
+
+        if reselector is not None:
+            audio_metrics = reselector.end_epoch()
+            audio_metrics['explore_loss'] = sum_explore_loss / num_train_batches
+            for name, value in audio_metrics.items():
+                tb_writer.add_scalar('audio_reselect/' + name, value, epoch)
+            print('Audio select epoch %03d: active=%d prev_v=%.4f prev_a=%.4f '
+                  'mean_v=%.4f mean_a=%.4f raw_a=%.4f adjusted_a=%.4f '
+                  'raw_keep=%.4f final_keep=%.4f rescued=%d suppressed=%d '
+                  'mean_abs_shift=%.4f planned=%d explored=%d explored_to_normal=%d '
+                  'previously_explored=%d returned_normal=%d max_pending_age=%d '
+                  'never_audio_ce=%d explore_loss=%.6f samples=%d' %
+                  (epoch + 1, audio_metrics['active_calibration'],
+                   audio_metrics.get('previous_visual', float('nan')),
+                   audio_metrics.get('previous_audio', float('nan')),
+                   audio_metrics['visual_mean'], audio_metrics['audio_mean'],
+                   audio_metrics['raw_a'], audio_metrics['adjusted_a'], audio_metrics['raw_keep'],
+                   audio_metrics['final_keep'], audio_metrics['rescued'], audio_metrics['suppressed'],
+                   audio_metrics['mean_abs_shift'], audio_metrics['planned'], audio_metrics['explored'],
+                   audio_metrics['explored_to_normal'], audio_metrics['previously_explored'],
+                   audio_metrics['returned_normal'], audio_metrics['max_pending_age'],
+                   audio_metrics['never_audio_ce'], audio_metrics['explore_loss'],
+                   audio_metrics['samples']), flush=True)
+            # No selection can depend on evaluation labels or scores. The
+            # frozen train snapshot is computed AFTER this epoch is complete.
+            if reselector.should_probe() and epoch + 1 < configs.epochs:
+                diag = collect_train_snapshot(model, nc_train_loader, device, reselector)
+                for name, value in diag.items():
+                    if math.isfinite(value):
+                        tb_writer.add_scalar('audio_reselect/probe_' + name, value, epoch)
+                print('NC probe epoch %03d: geometry_ready=%d ratio=%.6f separation=%.6f '
+                      'anchor=%d reference=%d geometry_valid=%d snapshots=%d pending=%d '
+                      'budget=%d rotation=%d geometric=%d planned=%d ranked_eligible=%d '
+                      'selected_gain=%+.8f selected_ff=%.4f' %
+                      (epoch + 1, diag['geometry_ready'], diag['ratio'], diag['separation'],
+                       diag['anchor'], diag['reference'], diag['geometry_valid'],
+                       diag['snapshots'], diag['pending'], diag['budget'],
+                       diag['rotation'], diag['geometric'], diag['planned'], diag['ranked_eligible'],
+                       diag['selected_gain'], diag['selected_ff']), flush=True)
 
     score_writer.close()
     score_writera.close()
