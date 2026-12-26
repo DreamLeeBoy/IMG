@@ -91,3 +91,9 @@ Change the config `model_name` in `main.py` to the model_name of `your checkpoin
 See [DMIL.md](DMIL.md) for optional MDA/CCS training, commands, diagnostics,
 and tests on `gaussian-cdlv2`. Both options are disabled by default.
 
+
+## Difficulty-Aware Audio Sample Selection (DAAS)
+
+See [DAAS.md](DAAS.md) for the optional difficulty-conditioned audio
+selection rule, Charades-IV2 training command, diagnostics and tests.
+DAAS is disabled by default and cannot be combined with DMIL MDA/CCS.

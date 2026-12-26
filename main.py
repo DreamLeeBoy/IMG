@@ -8,6 +8,7 @@ from tqdm import tqdm
 from model.IMGNet import IMGNet,IMGNet4VLM, build_optimizer_and_scheduler
 from model.losses import gaussian_cdl_loss, uniform_cdl_loss
 from model.dmil import DMILSelector, compute_dmil_loss
+from model.daas import DAASSelector, compute_daas_loss
 from util.data_util import load_i3d_video_features,load_internvideo_features,load_video_clip_sf_features, save_json, load_json, load_audio_features,fix_json
 from util.data_gen import gen_or_load_dataset
 from util.data_gen_iv2 import gen_or_load_dataset_iv2
@@ -48,6 +49,19 @@ parser.add_argument('--dmil_ccs_min_history', type=int, default=5,
                     help='minimum previous epoch observations for a CCS decision')
 parser.add_argument('--dmil_ccs_window', type=int, default=10,
                     help='number of previous epochs to test; 0 uses all history')
+# Difficulty-aware audio selection, independent of the DMIL ablation.
+parser.add_argument('--daas', action='store_true',
+                    help='enable previous-epoch difficulty-conditioned audio selection')
+parser.add_argument('--daas_groups', type=int, default=4,
+                    help='number of visual difficulty quantile groups')
+parser.add_argument('--daas_alpha', type=float, default=0.5,
+                    help='fraction of the group-specific median loss-gap correction')
+parser.add_argument('--daas_max_shift', type=float, default=1.0,
+                    help='maximum absolute shift of the audio-minus-visual CE threshold')
+parser.add_argument('--daas_warmup_epochs', type=int, default=5,
+                    help='epochs of original IMG gating before DAAS calibration')
+parser.add_argument('--daas_min_group_size', type=int, default=32,
+                    help='minimum previous-epoch group size for nonzero correction')
 parser.add_argument('--test_path', type=str, default=None, help='the path of the trained model when testing')
 parser.add_argument("--save_predictions",type=str,default=None,help='the path to save predictions')
 
@@ -117,6 +131,15 @@ if configs.dmil_ccs_min_history < 3:
 if configs.dmil_ccs_window < 0 or (configs.dmil_ccs_window and
                                  configs.dmil_ccs_window < configs.dmil_ccs_min_history):
     parser.error('--dmil_ccs_window must be 0 or >= --dmil_ccs_min_history')
+
+if configs.daas and (configs.dmil_mda or configs.dmil_ccs):
+    parser.error('--daas cannot be combined with --dmil_mda or --dmil_ccs')
+if configs.daas_groups < 2 or configs.daas_min_group_size < 1 or configs.daas_warmup_epochs < 0:
+    parser.error('DAAS requires groups >= 2, min_group_size >= 1 and warmup_epochs >= 0')
+if not math.isfinite(configs.daas_alpha) or not 0.0 <= configs.daas_alpha <= 1.0:
+    parser.error('--daas_alpha must be in [0, 1]')
+if not math.isfinite(configs.daas_max_shift) or configs.daas_max_shift < 0.0:
+    parser.error('--daas_max_shift must be finite and non-negative')
 
 # One fixed bandwidth is shared across all videos, branches, and Start/End heads.
 cdl_loss_fn = (
@@ -250,6 +273,15 @@ if configs.mode.lower() == 'train':
         print('DMIL: MDA=%s alpha=%.3f CCS=%s warmup_epochs=%d' %
               (configs.dmil_mda, dmil.alpha, configs.dmil_ccs,
                configs.dmil_warmup_epochs), flush=True)
+    daas = None
+    if configs.daas:
+        daas = DAASSelector(
+            groups=configs.daas_groups, alpha=configs.daas_alpha,
+            max_shift=configs.daas_max_shift, warmup_epochs=configs.daas_warmup_epochs,
+            min_group_size=configs.daas_min_group_size)
+        print('DAAS: groups=%d alpha=%.3f max_shift=%.3f warmup_epochs=%d min_group_size=%d' %
+              (daas.groups, daas.alpha, daas.max_shift, daas.warmup_epochs,
+               daas.min_group_size), flush=True)
     # start training
     best_r1i7 = -1.0
     score_writer = open(os.path.join(model_dir, "eval_results.txt"), mode="w", encoding="utf-8")
@@ -263,6 +295,8 @@ if configs.mode.lower() == 'train':
         model.train()
         if dmil is not None:
             dmil.reset_epoch_stats()
+        if daas is not None:
+            daas.begin_epoch(epoch)
         sum_ga_loss=0
         sum_av_loss=0
         sum_a_loss=0
@@ -319,7 +353,11 @@ if configs.mode.lower() == 'train':
             sum_av_loss+=loc_loss_av.mean().item()
 
    
-            if dmil is None:
+            if daas is not None:
+                ga_loss,labela,boola = compute_daas_loss(
+                    daas, loc_loss_a, loc_loss_v, param_a, video_mask,
+                    configs.our_loss_th, configs.tmp)
+            elif dmil is None:
                 ga_loss,labela,boola = model.compute_ga_loss(loc_loss_a.detach(),loc_loss_v.detach(),param_a,configs.our_loss_th,configs.tmp)
             else:
                 sample_ids = [r['sample_id'] for r in records] if configs.dmil_ccs else None
@@ -407,6 +445,31 @@ if configs.mode.lower() == 'train':
                    dmil_metrics['raw_audio_keep_rate'], dmil_metrics['mda_audio_keep_rate'],
                    dmil_metrics['audio_keep_rate'], dmil_metrics['ccs_protected_count']),
                   flush=True)
+
+        if daas is not None:
+            daas_metrics, used_stats, group_metrics = daas.end_epoch()
+            for name, value in daas_metrics.items():
+                tb_writer.add_scalar('daas/' + name, value, epoch)
+            print('DAAS epoch %03d: active=%d raw_a=%.4f adjusted_a=%.4f '
+                  'raw_keep=%.4f final_keep=%.4f rescued=%d suppressed=%d samples=%d' %
+                  (epoch + 1, daas_metrics['active'], daas_metrics['raw_audio_mean'],
+                   daas_metrics['adjusted_audio_mean'], daas_metrics['raw_keep_rate'],
+                   daas_metrics['keep_rate'], daas_metrics['rescued_count'],
+                   daas_metrics['suppressed_count'], daas_metrics['samples']), flush=True)
+            if used_stats is not None:
+                kappa0 = configs.tmp * math.log((1.0 - configs.our_loss_th) / configs.our_loss_th)
+                print('DAAS groups %03d: previous_global_gap=%.4f cuts=%s' %
+                      (epoch + 1, used_stats.global_median,
+                       np.array2string(used_stats.cuts, precision=4)), flush=True)
+                for group in group_metrics:
+                    k = group['group']
+                    print('DAAS group %03d/%d: previous_n=%d previous_gap=%.4f n=%d '
+                          'shift=%+.4f kappa=%.4f raw_keep=%.4f final_keep=%.4f' %
+                          (epoch + 1, k, group['previous_count'], group['previous_median'],
+                           group['count'], group['shift'], kappa0 + group['shift'],
+                           group['raw_keep'], group['keep']), flush=True)
+                    for name in ('shift', 'raw_keep', 'keep', 'count'):
+                        tb_writer.add_scalar('daas/group_%d/%s' % (k, name), group[name], epoch)
 
     score_writer.close()
     score_writera.close()
