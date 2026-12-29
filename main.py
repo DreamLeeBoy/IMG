@@ -1,5 +1,6 @@
 import os
 import argparse
+import csv
 import math
 from functools import partial
 import torch
@@ -11,6 +12,7 @@ from util.data_util import load_i3d_video_features,load_internvideo_features,loa
 from util.data_gen import gen_or_load_dataset
 from util.data_gen_iv2 import gen_or_load_dataset_iv2
 from util.data_loader import get_train_loader, get_test_loader
+from util.audio_participation import AudioParticipationStats
 from util.runner_utils import set_th_config, convert_length_to_mask, eval_test, filter_checkpoints, \
     get_last_checkpoint, grader
 import numpy as np
@@ -204,6 +206,12 @@ if configs.mode.lower() == 'train':
     score_writer = open(os.path.join(model_dir, "eval_results.txt"), mode="w", encoding="utf-8")
     score_writera = open(os.path.join(model_dir, "eval_resultsa.txt"), mode="w", encoding="utf-8")
     score_writerv = open(os.path.join(model_dir, "eval_resultsv.txt"), mode="w", encoding="utf-8")
+    audio_stats = AudioParticipationStats()
+    audio_stats_file = open(os.path.join(model_dir, 'audio_participation.csv'),
+                            mode='w', newline='', encoding='utf-8')
+    audio_stats_writer = csv.DictWriter(audio_stats_file, fieldnames=['epoch', *audio_stats.summary()])
+    audio_stats_writer.writeheader()
+    audio_stats_file.flush()
     print('start training...', flush=True)
     global_step = 0
 
@@ -216,15 +224,16 @@ if configs.mode.lower() == 'train':
         sum_v_loss=0
         sum_kl_loss=0
         sum_cdl_loss=0
-        sum_valid=0
+        audio_stats.reset_epoch()
         warm = exp_up.get_value(epoch)
         p_warm = p_up.get_value(epoch)
-        for data in tqdm(train_loader, total=num_train_batches, desc='Epoch %3d / %3d' % (epoch + 1, configs.epochs)):
+        train_bar = tqdm(train_loader, total=num_train_batches, desc='Epoch %3d / %3d' % (epoch + 1, configs.epochs))
+        for data in train_bar:
             # len(train_loader) batches
             global_step += 1
             
             
-            _ , vfeats, vfeat_lens, afeats,tfeats, tfeat_lens,  word_ids, char_ids, s_labels, e_labels,h_labels,pos,neg = data
+            records, vfeats, vfeat_lens, afeats,tfeats, tfeat_lens, word_ids, char_ids, s_labels, e_labels,h_labels,pos,neg = data
             # prepare features
             vfeats, vfeat_lens = vfeats.to(device), vfeat_lens.to(device)
             afeats= afeats.to(device)
@@ -270,8 +279,6 @@ if configs.mode.lower() == 'train':
 
             valid=torch.sum(boola)
 
-            sum_valid=sum_valid+labela.shape[0]-valid
-
             total_loss =  loc_loss_av.mean()+ loc_loss_v.mean() + torch.sum(boola*loc_loss_a)/(valid+1e-6) # location loss
 
             # CDL is applied to every valid temporal class (excluding the GT index).
@@ -308,9 +315,36 @@ if configs.mode.lower() == 'train':
             nn.utils.clip_grad_norm_(model.parameters(), configs.clip_norm)
             optimizer.step()
             scheduler.step()
+
+            # boola gates the audio auxiliary losses, not the AV fusion itself.
+            # Reconstruct the warm-up-adjusted fusion coefficient exactly as in ParameterPredictor.
+            effective_ap = 0.5 * (1 - p_warm) + p_warm * param_a.detach()
+            audio_batch = torch.stack((boola.detach().float(), param_a.detach().float(),
+                                       labela.detach().float(), effective_ap.float()), dim=1).cpu().tolist()
+            audio_stats.update(records, audio_batch)
+            train_bar.set_postfix(audio_used=audio_stats.samples_participating,
+                                  audio_skipped=audio_stats.samples_excluded,
+                                  audio_rate=f'{audio_stats.participation_rate:.2%}', refresh=False)
             
             if global_step % eval_period == 0 or global_step % num_train_batches == 0:
                 if global_step % num_train_batches == 0:
+                    audio_summary = audio_stats.summary()
+                    audio_stats_writer.writerow({'epoch': epoch + 1, **audio_summary})
+                    audio_stats_file.flush()
+                    for key, value in audio_summary.items():
+                        tb_writer.add_scalar('audio_participation/' + key, value, epoch + 1)
+                    print('\n[Audio participation] Epoch {} | samples: total={} used={} skipped={} rate={:.2%} | '
+                          'unique audio tracks: total={} fully_skipped={} partially_skipped={} | '
+                          'never selected so far: samples={} tracks={} | '
+                          'mean effective ap={:.4f} zero ap={} skipped_with_nonzero_ap={}'.format(
+                              epoch + 1, audio_summary['samples_total'], audio_summary['samples_participating'],
+                              audio_summary['samples_excluded'], audio_summary['sample_participation_rate'],
+                              audio_summary['audio_tracks_total'], audio_summary['audio_tracks_fully_excluded'],
+                              audio_summary['audio_tracks_partially_excluded'],
+                              audio_summary['samples_never_participated_cumulative'],
+                              audio_summary['audio_tracks_never_participated_cumulative'],
+                              audio_summary['mean_effective_ap'], audio_summary['zero_effective_ap_samples'],
+                              audio_summary['excluded_samples_with_nonzero_ap']), flush=True)
                     tb_writer.add_scalar('av loss',sum_av_loss/num_train_batches,epoch)
                     tb_writer.add_scalar('v loss',sum_v_loss/num_train_batches,epoch)
                     tb_writer.add_scalar('a loss',sum_a_loss/num_train_batches,epoch)
@@ -337,6 +371,7 @@ if configs.mode.lower() == 'train':
                     filter_checkpoints(model_dir, suffix='t7', max_to_keep=3)
                 model.train()          
 
+    audio_stats_file.close()
     score_writer.close()
     score_writera.close()
     score_writerv.close()
