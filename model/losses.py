@@ -207,3 +207,71 @@ def gaussian_cdl_loss(logits, targets, valid_mask, bandwidth):
     log_complement_probs = log_complement_probs.masked_fill(~valid_mask, 0.0)
 
     return -(targets_distribution * log_complement_probs).sum(dim=1)
+
+
+def _drainage_inputs(logits, drainage_logits, valid_mask):
+    """Keep a separate sample-level logit, never a candidate video index."""
+    if logits.ndim != 2 or valid_mask.shape != logits.shape:
+        raise ValueError("logits and valid_mask must have shape [batch_size, seq_len]")
+    if drainage_logits.shape != (logits.size(0),):
+        raise ValueError("drainage_logits must have shape [batch_size]")
+    dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+    valid_mask = valid_mask.to(device=logits.device, dtype=torch.bool)
+    temporal = logits.to(dtype=dtype).masked_fill(~valid_mask, -torch.inf)
+    return temporal, drainage_logits.to(device=logits.device, dtype=dtype), valid_mask
+
+
+def gdrainage_loss(logits, drainage_logits, targets, valid_mask,
+                   bandwidth=0.1, alpha=1.0, beta=1.0):
+    """Per-sample Gaussian distance-aware Drainage loss (one boundary).
+
+    log(1 + alpha * (p_d + sum_{j != y} p_j) / p_y
+          + beta * sum_{j != y}(w_j * p_j) / p_d),
+    where w_j = 1 - exp(-D(j,y)^2 / (2*sigma^2)), D is normalized by
+    max(valid_length - 1, 1), and probabilities use T_valid + 1 logits.
+
+    Evaluate via log-sum-exp of logit differences instead of probability
+    ratios. The Gaussian weights are deliberately NOT sum-normalized:
+    the final term is an error-weighted probability mass, not a CDL target.
+    """
+    bandwidth = _validate_bandwidth(bandwidth)
+    alpha, beta = float(alpha), float(beta)
+    if not all(math.isfinite(x) and x > 0.0 for x in (alpha, beta)):
+        raise ValueError("alpha and beta must be finite and positive")
+    temporal, drainage, valid_mask = _drainage_inputs(logits, drainage_logits, valid_mask)
+    if targets.shape != (logits.size(0),):
+        raise ValueError("targets must have shape [batch_size]")
+    targets = targets.to(device=logits.device, dtype=torch.long)
+    if logits.size(1) == 0 or torch.any((targets < 0) | (targets >= logits.size(1))):
+        raise ValueError("Every target must be within the temporal sequence")
+    if not torch.all(valid_mask.gather(1, targets[:, None])):
+        raise ValueError("Every target must be a valid temporal position")
+
+    target_logits = temporal.gather(1, targets[:, None])
+    positions = torch.arange(logits.size(1), device=logits.device)[None, :]
+    non_target = valid_mask & (positions != targets[:, None])
+    # Double precision for fixed distance weights only, so very small or large
+    # bandwidths do not require dividing probabilities or clamping the loss.
+    length = (valid_mask.sum(dim=1, keepdim=True) - 1).clamp_min(1)
+    distances = (positions - targets[:, None]).abs().to(torch.float64) / length
+    weights = -torch.expm1(-0.5 * (distances / bandwidth).square())
+    log_weights = weights.masked_fill(~non_target, 0.0).log().to(temporal.dtype)
+
+    d = drainage[:, None]
+    wrong_logits = temporal.masked_fill(~non_target, -torch.inf)
+    terms = torch.cat((
+        torch.zeros_like(d),
+        d - target_logits + math.log(alpha),
+        wrong_logits - target_logits + math.log(alpha),
+        wrong_logits - d + math.log(beta) + log_weights,
+    ), dim=1)
+    # Keep the constant 1 and the drainage/target constraint for singleton
+    # sequences; the complementary terms disappear exactly.
+    return torch.logsumexp(terms, dim=1)
+
+
+def drainage_probability(logits, drainage_logits, valid_mask):
+    """Open-drainage probability; ordinary boundary decoding remains closed."""
+    temporal, drainage, _ = _drainage_inputs(logits, drainage_logits, valid_mask)
+    joint = torch.cat((temporal, drainage[:, None]), dim=1)
+    return torch.softmax(joint, dim=1)[:, -1]

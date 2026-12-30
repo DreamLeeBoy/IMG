@@ -1,4 +1,5 @@
 import os
+import csv
 import glob
 import random
 import numpy as np
@@ -7,6 +8,7 @@ import torch.utils.data
 import torch.backends.cudnn
 from tqdm import tqdm
 from util.data_util import index_to_time
+from model.losses import drainage_probability
 import pickle
 import json
 
@@ -70,7 +72,8 @@ def calculate_iou(i0, i1):
     iou = 1.0 * (inter[1] - inter[0]) / (union[1] - union[0])
     return max(0.0, iou)
 
-def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=None, configs=None):
+def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=None, configs=None,
+              gdrainage_stats_path=None):
     ious = []
     iousa=[]
     iousv=[]
@@ -81,6 +84,10 @@ def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=N
     sum_a=0
     sum_v=0
     # dic=dict()
+
+    use_drainage = getattr(configs, 'w_gdrainage', 0.0) > 0.0
+    drainage_keys = ('av_start', 'av_end', 'v_start', 'v_end', 'a_start', 'a_end')
+    drainage_batches = []
 
     with torch.no_grad():
         result_line=[]
@@ -96,11 +103,15 @@ def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=N
             
             s_labels, e_labels = s_labels.to(device), e_labels.to(device)
             if tfeats==None:
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,parama = model(word_ids, char_ids, vfeats, video_mask, afeats,query_mask,1)
+                outputs = model(word_ids, char_ids, vfeats, video_mask, afeats,query_mask,1,
+                                return_drainage=use_drainage)
             else:
                 tfeats, tfeat_lens = tfeats.to(device), tfeat_lens.to(device)
                 text_mask = convert_length_to_mask(tfeat_lens).to(device)
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,parama = model(vfeats, video_mask, afeats,tfeats, text_mask,1)
+                outputs = model(vfeats, video_mask, afeats,tfeats, text_mask,1,
+                                return_drainage=use_drainage)
+            (start_logits_av, end_logits_av, start_logits_v, end_logits_v,
+             start_logits_a, end_logits_a, v_score, a_score, av_score, parama) = outputs[:10]
     
 
             count+=start_logits_av.shape[0]
@@ -126,7 +137,22 @@ def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=N
             start_indicesv = start_indicesv.cpu().numpy()
             end_indicesv = end_indicesv.cpu().numpy()
             
-            for record, start_index, end_index,start_indexa, end_indexa,start_indexv, end_indexv in zip(records, start_indices, end_indices, start_indicesa, end_indicesa, start_indicesv, end_indicesv):
+            if use_drainage:
+                # The temporal predictions above exclude all drainage nodes.
+                # Assess each boundary independently using the decoded index
+                # error normalized by the actual (not padded) video length.
+                pds = torch.stack([
+                    drainage_probability(logit, dlogit, video_mask)
+                    for logit, dlogit in zip(outputs[:6], outputs[10])
+                ], dim=1).cpu().numpy()
+                labels = np.column_stack((s_labels.cpu().numpy(), e_labels.cpu().numpy()) * 3)
+                decoded = np.column_stack((start_indices, end_indices, start_indicesv,
+                                           end_indicesv, start_indicesa, end_indicesa))
+                denom = (vfeat_lens.cpu().numpy() - 1).clip(min=1)[:, None]
+                errors = np.abs(decoded - labels) / denom
+                drainage_batches.append(np.stack((pds, errors), axis=-1))
+
+            for batch_idx, (record, start_index, end_index, start_indexa, end_indexa, start_indexv, end_indexv) in enumerate(zip(records, start_indices, end_indices, start_indicesa, end_indicesa, start_indicesv, end_indicesv)):
                 
                 start_time, end_time = index_to_time(start_index, end_index, record["v_len"], record["duration"])
                 iou = calculate_iou(i0=[start_time, end_time], i1=[record["s_time"], record["e_time"]])
@@ -145,6 +171,33 @@ def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=N
 
                 rec[-1]['v_pre_s'] = start_time
                 rec[-1]['v_pre_e'] = end_time
+                if use_drainage:
+                    for k, key in enumerate(drainage_keys):
+                        rec[-1]['p_d_' + key] = float(pds[batch_idx, k])
+                        rec[-1]['normalized_error_' + key] = float(errors[batch_idx, k])
+
+
+    if use_drainage and drainage_batches:
+        samples = np.concatenate(drainage_batches, axis=0)
+        row = {'epoch': epoch, 'step': global_step, 'samples': len(samples)}
+        for k, key in enumerate(drainage_keys):
+            pd, error = samples[:, k, 0], samples[:, k, 1]
+            row['mean_pd_' + key] = float(pd.mean())
+            row['mean_normalized_error_' + key] = float(error.mean())
+            row['pearson_pd_error_' + key] = (
+                float(np.corrcoef(pd, error)[0, 1])
+                if len(pd) > 1 and pd.std() > 1e-12 and error.std() > 1e-12 else ''
+            )
+        if gdrainage_stats_path is not None:
+            new_file = not os.path.exists(gdrainage_stats_path) or os.path.getsize(gdrainage_stats_path) == 0
+            with open(gdrainage_stats_path, 'a', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=list(row))
+                if new_file:
+                    writer.writeheader()
+                writer.writerow(row)
+        print('[GDrainage eval] ' + ' | '.join(
+            f'{key}: p_d={row["mean_pd_" + key]:.4f}, error={row["mean_normalized_error_" + key]:.4f}'
+            for key in drainage_keys), flush=True)
 
     if configs != None and configs.save_predictions != None:
         with open(configs.save_predictions, 'wb') as f:

@@ -88,3 +88,43 @@ Change the config `model_name` in `main.py` to the model_name of `your checkpoin
 
 
 
+
+## Gaussian distance-aware Drainage (GDrainage)
+
+Experimental extension of [Drainage](https://arxiv.org/abs/2512.03182).
+Each AV, visual and audio boundary head (start/end) has its own learnable
+sample-level drainage logit. The original temporal logits remain unchanged
+in shape; padded positions and the drainage node are excluded during moment
+decoding. The original CE remains the `labela`/`boola` supervision signal,
+and the new audio boundary loss follows the same `boola` mask.
+
+```bash
+# Standalone GDrainage (CE replacement, no complementary loss)
+python main.py --task charades --visual_features i3d --mode train --gpu_idx 0 --seed 515 \
+    --w_gdrainage 1.0 --gdrainage_sigma 0.1 --w_cdl 0 --suffix gdrainage
+
+# GDrainage + Gaussian-CDL (match your baseline's CDL bandwidth and weight)
+python main.py --task charades --visual_features i3d --mode train --gpu_idx 0 --seed 515 \
+    --w_gdrainage 1.0 --gdrainage_sigma 0.1 \
+    --cdl_type gaussian --gaussian_sigma 0.1 --w_cdl 1.0 --suffix gdrainage_gaussian_cdl
+```
+
+`--w_gdrainage 0` (default) adds no heads and uses the original boundary CE.
+Values in (0,1) interpolate CE and GDrainage; 1 replaces the boundary CE
+without adding a duplicate CE term. `--gdrainage_alpha` and
+`--gdrainage_beta` default to 1. Gaussian weights use normalized valid
+video length and are not normalized across classes. The CDL objective,
+fusion gate, warm-up, and saliency/distillation losses remain unchanged.
+The displayed sigma is a starting experiment, not a validated optimum.
+
+Evaluation saves `<task>-<visual_features>-gdrainage-eval.csv` in the
+experiment's model directory, with six mean drainage probabilities, six
+mean normalized decoded boundary errors, and Pearson correlations between
+the two (blank if undefined). With `--save_predictions`, per-example
+drainage probabilities and errors are also included in the existing
+prediction pickle. These scores measure model uncertainty, not causal
+modality gains.
+
+```bash
+python -m unittest discover -s tests -p test_gdrainage.py
+```

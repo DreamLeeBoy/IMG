@@ -918,19 +918,34 @@ class ConditionedPredictor(nn.Module):
             Conv1D(in_dim=dim, out_dim=1, kernel_size=1, stride=1, padding=0, bias=True)
         )
 
-    def forward(self, x, mask):
+    def enable_drainage(self, dim):
+        # A distinct learned logit for each boundary, derived from its own
+        # query-conditioned features. Enable only for GDrainage experiments.
+        self.start_drainage = nn.Linear(2 * dim, 1)
+        self.end_drainage = nn.Linear(2 * dim, 1)
 
+    @staticmethod
+    def _pool_for_drainage(features, mask):
+        valid = mask.to(torch.bool).unsqueeze(-1)
+        pooled = features.masked_fill(~valid, 0.0).sum(dim=1)
+        return pooled / valid.sum(dim=1).clamp_min(1).to(features.dtype)
 
+    def forward(self, x, mask, return_drainage=False):
         start_features = self.encoder(x, mask)
         end_features = self.encoder(start_features, mask)
         start_features = self.start_layer_norm(start_features)
         end_features = self.end_layer_norm(end_features)
-        
-        start_features = self.start_block(torch.cat([start_features, x], dim=2))
-        end_features = self.end_block(torch.cat([end_features, x], dim=2))
-        start_logits = mask_logits(start_features.squeeze(2), mask=mask)
-        end_logits = mask_logits(end_features.squeeze(2), mask=mask)
-        return start_logits, end_logits
+
+        start_context = torch.cat([start_features, x], dim=2)
+        end_context = torch.cat([end_features, x], dim=2)
+        start_logits = mask_logits(self.start_block(start_context).squeeze(2), mask=mask)
+        end_logits = mask_logits(self.end_block(end_context).squeeze(2), mask=mask)
+        if not return_drainage:
+            return start_logits, end_logits
+
+        start_d = self.start_drainage(self._pool_for_drainage(start_context, mask)).squeeze(-1)
+        end_d = self.end_drainage(self._pool_for_drainage(end_context, mask)).squeeze(-1)
+        return start_logits, end_logits, start_d, end_d
 
     @staticmethod
     def extract_index(start_logits, end_logits):

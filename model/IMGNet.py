@@ -77,6 +77,11 @@ class IMGNet(nn.Module):
         self.down_sample = MultiScaleFusion(dim=configs.dim,layers=configs.layers,drop_rate=configs.drop_rate)
         
         self.init_parameters()
+        # Create new heads after the original initialization, so existing
+        # parameters are initialized identically for a fixed seed.
+        if getattr(configs, 'w_gdrainage', 0.0) > 0.0:
+            for predictor in (self.predictor_av, self.predictor_v, self.predictor_a):
+                predictor.enable_drainage(configs.dim)
 
     def init_parameters(self):
         def init_weights(m):
@@ -88,7 +93,7 @@ class IMGNet(nn.Module):
                 m.reset_parameters()
         self.apply(init_weights)
 
-    def forward(self, word_ids, char_ids, video_features, va_mask, audio_features,q_mask,p_warm):
+    def forward(self, word_ids, char_ids, video_features, va_mask, audio_features,q_mask,p_warm, return_drainage=False):
         #ENC
         video_features = self.video_affine(video_features)
         audio_features = self.audio_affine(audio_features)
@@ -128,10 +133,13 @@ class IMGNet(nn.Module):
         av_score=self.saliency_proj_av(fuse).squeeze(-1)
 
 
-        start_logits_av, end_logits_av = self.predictor_av(fuse, mask=va_mask)
-        start_logits_v, end_logits_v = self.predictor_v(vt_features, mask=va_mask)
-        start_logits_a, end_logits_a = self.predictor_a(at_features, mask=va_mask)
-        return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1)
+        av = self.predictor_av(fuse, mask=va_mask, return_drainage=return_drainage)
+        v = self.predictor_v(vt_features, mask=va_mask, return_drainage=return_drainage)
+        a = self.predictor_a(at_features, mask=va_mask, return_drainage=return_drainage)
+        result = (*av[:2], *v[:2], *a[:2], v_score, a_score, av_score, o_ap.squeeze(1).squeeze(-1))
+        if return_drainage:
+            return (*result, (*av[2:], *v[2:], *a[2:]))
+        return result
         
     def extract_index(self, start_logits, end_logits):
         return self.predictor_v.extract_index(start_logits=start_logits, end_logits=end_logits)
@@ -247,6 +255,11 @@ class IMGNet4VLM(nn.Module):
         self.down_sample = MultiScaleFusion(dim=configs.dim,layers=configs.layers,drop_rate=configs.drop_rate)
         
         self.init_parameters()
+        # Create new heads after the original initialization, so existing
+        # parameters are initialized identically for a fixed seed.
+        if getattr(configs, 'w_gdrainage', 0.0) > 0.0:
+            for predictor in (self.predictor_av, self.predictor_v, self.predictor_a):
+                predictor.enable_drainage(configs.dim)
 
     def init_parameters(self):
         def init_weights(m):
@@ -258,7 +271,7 @@ class IMGNet4VLM(nn.Module):
                 m.reset_parameters()
         self.apply(init_weights)
 
-    def forward(self, video_features, va_mask, audio_features,text_features,q_mask,p_warm):
+    def forward(self, video_features, va_mask, audio_features,text_features,q_mask,p_warm, return_drainage=False):
         #ENC
         video_features = self.video_affine(video_features)
         audio_features = self.audio_affine(audio_features)
@@ -298,10 +311,13 @@ class IMGNet4VLM(nn.Module):
         av_score=self.saliency_proj_av(fuse).squeeze(-1)
 
 
-        start_logits_av, end_logits_av = self.predictor_av(fuse, mask=va_mask)
-        start_logits_v, end_logits_v = self.predictor_v(vt_features, mask=va_mask)
-        start_logits_a, end_logits_a = self.predictor_a(at_features, mask=va_mask)
-        return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1)
+        av = self.predictor_av(fuse, mask=va_mask, return_drainage=return_drainage)
+        v = self.predictor_v(vt_features, mask=va_mask, return_drainage=return_drainage)
+        a = self.predictor_a(at_features, mask=va_mask, return_drainage=return_drainage)
+        result = (*av[:2], *v[:2], *a[:2], v_score, a_score, av_score, o_ap.squeeze(1).squeeze(-1))
+        if return_drainage:
+            return (*result, (*av[2:], *v[2:], *a[2:]))
+        return result
         
     def extract_index(self, start_logits, end_logits):
         return self.predictor_v.extract_index(start_logits=start_logits, end_logits=end_logits)

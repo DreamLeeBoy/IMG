@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 from model.IMGNet import IMGNet,IMGNet4VLM, build_optimizer_and_scheduler
-from model.losses import gaussian_cdl_loss, uniform_cdl_loss
+from model.losses import gaussian_cdl_loss, uniform_cdl_loss, gdrainage_loss
 from util.data_util import load_i3d_video_features,load_internvideo_features,load_video_clip_sf_features, save_json, load_json, load_audio_features,fix_json
 from util.data_gen import gen_or_load_dataset
 from util.data_gen_iv2 import gen_or_load_dataset_iv2
@@ -32,6 +32,12 @@ parser.add_argument('--cdl_type', choices=('uniform', 'gaussian'), default='unif
                     help='CDL target construction: uniform (default) or gaussian')
 parser.add_argument('--gaussian_sigma', type=float, default=None,
                     help='fixed global Gaussian bandwidth; required when gaussian CDL is enabled')
+parser.add_argument('--w_gdrainage', type=float, default=0.0,
+                    help='GDrainage mixture weight in [0,1]: 0=original CE, 1=replace CE')
+parser.add_argument('--gdrainage_sigma', type=float, default=0.1,
+                    help='Gaussian bandwidth on normalized temporal distance')
+parser.add_argument('--gdrainage_alpha', type=float, default=1.0)
+parser.add_argument('--gdrainage_beta', type=float, default=1.0)
 parser.add_argument('--test_path', type=str, default=None, help='the path of the trained model when testing')
 parser.add_argument("--save_predictions",type=str,default=None,help='the path to save predictions')
 
@@ -87,6 +93,16 @@ if configs.cdl_type == 'gaussian' and configs.w_cdl > 0.0:
         parser.error('--gaussian_sigma is required when --cdl_type gaussian and --w_cdl > 0')
     if not math.isfinite(configs.gaussian_sigma) or configs.gaussian_sigma <= 0.0:
         parser.error('--gaussian_sigma must be finite and greater than zero')
+
+if not (math.isfinite(configs.w_gdrainage) and 0.0 <= configs.w_gdrainage <= 1.0):
+    parser.error('--w_gdrainage must be finite and in [0, 1]')
+for name in ('gdrainage_sigma', 'gdrainage_alpha', 'gdrainage_beta'):
+    value = getattr(configs, name)
+    if not (math.isfinite(value) and value > 0.0):
+        parser.error('--' + name + ' must be finite and positive')
+gdrainage_enabled = configs.w_gdrainage > 0.0
+gdrainage_loss_fn = partial(gdrainage_loss, bandwidth=configs.gdrainage_sigma,
+                            alpha=configs.gdrainage_alpha, beta=configs.gdrainage_beta)
 
 # One fixed bandwidth is shared across all videos, branches, and Start/End heads.
 cdl_loss_fn = (
@@ -183,16 +199,25 @@ device = torch.device(cuda_str if torch.cuda.is_available() else 'cpu')
 # create model dir
 home_dir = os.path.join(configs.model_dir, '_'.join([configs.model_name, configs.task,configs.visual_features,
                                                      'v_'+str(configs.max_pos_len), 'a_'+str(configs.max_pos_len_a)]))
-tb_writer=SummaryWriter(log_dir="runs/"+home_dir)
 if configs.suffix is not None:
     home_dir = home_dir + '_' + configs.suffix
+elif gdrainage_enabled:
+    # Protect the existing CE/Gaussian-CDL baseline directory.
+    home_dir += '_gdrainage'
+tb_writer = SummaryWriter(log_dir="runs/"+home_dir)
 model_dir = os.path.join(home_dir, "model")
+gdrainage_stats_path = os.path.join(
+    model_dir, f'{configs.task}-{configs.visual_features}-gdrainage-eval.csv')
+
 
 
 # train and test
 if configs.mode.lower() == 'train':
     if not os.path.exists(model_dir):
         os.makedirs(model_dir)
+    if gdrainage_enabled and os.path.exists(gdrainage_stats_path):
+        # Match the existing eval_results behaviour for a fresh training run.
+        os.remove(gdrainage_stats_path)
     eval_period = num_train_batches // 2
     save_json(vars(configs), os.path.join(model_dir, 'configs.json'), sort_keys=True, save_pretty=True)
     # build model
@@ -224,6 +249,7 @@ if configs.mode.lower() == 'train':
         sum_v_loss=0
         sum_kl_loss=0
         sum_cdl_loss=0
+        sum_gdrainage_loss=0
         audio_stats.reset_epoch()
         warm = exp_up.get_value(epoch)
         p_warm = p_up.get_value(epoch)
@@ -248,11 +274,13 @@ if configs.mode.lower() == 'train':
             if tfeats!=None:
                 tfeats, tfeat_lens = tfeats.to(device), tfeat_lens.to(device)
                 text_mask = convert_length_to_mask(tfeat_lens).to(device)
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a = \
-                    model(vfeats, video_mask, afeats,tfeats, text_mask,p_warm)
+                outputs = model(vfeats, video_mask, afeats,tfeats, text_mask,p_warm,
+                                return_drainage=gdrainage_enabled)
             else:
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a = \
-                    model(word_ids, char_ids, vfeats, video_mask, afeats, query_mask,p_warm)
+                outputs = model(word_ids, char_ids, vfeats, video_mask, afeats, query_mask,p_warm,
+                                return_drainage=gdrainage_enabled)
+            (start_logits_av, end_logits_av, start_logits_v, end_logits_v,
+             start_logits_a, end_logits_a, v_score, a_score, av_score, param_a) = outputs[:10]
 
             loc_loss_av = model.compute_loss(start_logits_av, end_logits_av, s_labels, e_labels)
             loc_loss_v = model.compute_loss(start_logits_v, end_logits_v, s_labels, e_labels)
@@ -280,6 +308,21 @@ if configs.mode.lower() == 'train':
             valid=torch.sum(boola)
 
             total_loss =  loc_loss_av.mean()+ loc_loss_v.mean() + torch.sum(boola*loc_loss_a)/(valid+1e-6) # location loss
+
+            # Replace (or interpolate) boundary CE only. Keep the original CE
+            # above as the unchanged definition of labela/boola, and retain
+            # IMG's selective audio supervision for the new boundary loss.
+            if gdrainage_enabled:
+                d_av_s, d_av_e, d_v_s, d_v_e, d_a_s, d_a_e = outputs[10]
+                gd_av = (gdrainage_loss_fn(start_logits_av, d_av_s, s_labels, video_mask)
+                         + gdrainage_loss_fn(end_logits_av, d_av_e, e_labels, video_mask))
+                gd_v = (gdrainage_loss_fn(start_logits_v, d_v_s, s_labels, video_mask)
+                        + gdrainage_loss_fn(end_logits_v, d_v_e, e_labels, video_mask))
+                gd_a = (gdrainage_loss_fn(start_logits_a, d_a_s, s_labels, video_mask)
+                        + gdrainage_loss_fn(end_logits_a, d_a_e, e_labels, video_mask))
+                gd_total = gd_av.mean() + gd_v.mean() + torch.sum(boola * gd_a) / (valid + 1e-6)
+                total_loss = (1.0 - configs.w_gdrainage) * total_loss + configs.w_gdrainage * gd_total
+                sum_gdrainage_loss += gd_total.detach().item()
 
             # CDL is applied to every valid temporal class (excluding the GT index).
             # The target construction is selected by --cdl_type. Padded positions
@@ -351,11 +394,16 @@ if configs.mode.lower() == 'train':
                     tb_writer.add_scalar('kl loss',sum_kl_loss/num_train_batches,epoch)
                     tb_writer.add_scalar('cdl loss',sum_cdl_loss/num_train_batches,epoch)
                     tb_writer.add_scalar('ga loss',sum_ga_loss/num_train_batches,epoch)
+                    if gdrainage_enabled:
+                        mean_gd = sum_gdrainage_loss / num_train_batches
+                        tb_writer.add_scalar('gdrainage/loss', mean_gd, epoch + 1)
+                        print(f'[GDrainage] Epoch {epoch + 1} | loss={mean_gd:.6f}', flush=True)
                 else:
                     eval_period+=num_train_batches
                 model.eval()
                 r1i3, r1i5, r1i7, mi, score_str,score_stra ,score_strv = eval_test(model=model, data_loader=test_loader, device=device,
-                                                            mode='test', epoch=epoch + 1, global_step=global_step,configs=configs)
+                                                            mode='test', epoch=epoch + 1, global_step=global_step,configs=configs,
+                                                            gdrainage_stats_path=gdrainage_stats_path if gdrainage_enabled else None)
                 print('\nEpoch: %2d | Step: %5d | r1i3: %.2f | r1i5: %.2f | r1i7: %.2f | mIoU: %.2f' % (
                     epoch + 1, global_step, r1i3, r1i5, r1i7, mi), flush=True)
                 score_writer.write(score_str)
@@ -383,12 +431,18 @@ elif configs.mode.lower() == 'test':
     pre_configs = load_json(os.path.join(model_dir, "configs.json"))
     parser.set_defaults(**pre_configs)
     configs = parser.parse_args()
-    model = IMGNet(configs=configs, word_vectors=dataset['word_vector']).to(device)
+    if text_features is None:
+        model = IMGNet(configs=configs, word_vectors=dataset['word_vector']).to(device)
+    else:
+        model = IMGNet4VLM(configs=configs, word_vectors=dataset['word_vector']).to(device)
     filename=get_last_checkpoint(model_dir)
     model.load_state_dict(torch.load(filename,map_location=device),strict=True)
     model.eval()
 
-    r1i3, r1i5, r1i7, mi, *_ = eval_test(model=model, data_loader=test_loader, device=device, mode='test',configs=configs)
+    r1i3, r1i5, r1i7, mi, *_ = eval_test(model=model, data_loader=test_loader, device=device, mode='test',configs=configs,
+                                            gdrainage_stats_path=os.path.join(
+                                                model_dir, f'{configs.task}-{configs.visual_features}-gdrainage-test.csv'
+                                            ) if getattr(configs, 'w_gdrainage', 0.0) > 0.0 else None)
     print("\n" + "\x1b[1;31m" + "Rank@1, IoU=0.3:\t{:.2f}".format(r1i3) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "Rank@1, IoU=0.5:\t{:.2f}".format(r1i5) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "Rank@1, IoU=0.7:\t{:.2f}".format(r1i7) + "\x1b[0m", flush=True)
