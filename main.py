@@ -1,5 +1,6 @@
 import os
 import argparse
+import csv
 import math
 from functools import partial
 import torch
@@ -18,6 +19,7 @@ import faulthandler
 from IPython import embed
 from torch.utils.tensorboard import SummaryWriter
 from warm_up import ExpUp, counterfactual_delta
+from util.training_monitor import choose_training_monitor, evaluation_due
 
 
 faulthandler.enable()
@@ -34,6 +36,7 @@ parser.add_argument('--test_path', type=str, default=None, help='the path of the
 parser.add_argument("--save_predictions",type=str,default=None,help='the path to save predictions')
 # Counterfactual search is opt-in: baseline configurations/checkpoints remain valid.
 parser.add_argument('--enable_cf', action='store_true', help='enable joint multi-granularity counterfactual search')
+parser.add_argument('--cf_no_test_monitor', action='store_true', help='when CF has no validation split, disable per-epoch test monitoring (latest CF checkpoint is still saved)')
 parser.add_argument('--cf_start_epoch', type=int, default=10, help='zero-based epoch of first intervention (>= 10)')
 parser.add_argument('--cf_beta', type=float, default=0.9, help='epoch-wise exponential search-radius schedule')
 parser.add_argument('--cf_delta_max', type=float, default=0.5, help='upper bound of relative perturbation radius')
@@ -238,12 +241,25 @@ if configs.mode.lower() == 'train':
     optimizer, scheduler = build_optimizer_and_scheduler(model, configs=configs) # warm_up and weight_reduce are related to num_train_steps
     # start training
     best_r1i7 = -1.0
-    # Never choose CF checkpoints using test ground truth. Some original
-    # datasets have no val split; for them save the latest active epoch.
-    selection_loader = val_loader if configs.enable_cf else test_loader
-    selection_mode = 'val' if configs.enable_cf else 'test'
-    if configs.enable_cf and selection_loader is None:
-        print('CF: no validation split; save latest active epoch, test only in --mode test.', flush=True)
+    # Monitoring and checkpoint selection are separate. Charades has no val
+    # split, so restore per-epoch test metrics without selecting by test score.
+    monitor = choose_training_monitor(configs.enable_cf, val_loader, test_loader,
+                                      configs.cf_no_test_monitor)
+    if configs.enable_cf and not monitor.select_by_metric:
+        if monitor.loader is None:
+            print('CF: no validation split; test monitoring disabled, save latest active epoch.', flush=True)
+        else:
+            print('CF: no validation split; monitor test each epoch, save latest active epoch (not best test score).', flush=True)
+    loss_path = os.path.join(model_dir, 'train_losses.csv')
+    loss_file = open(loss_path, 'w', encoding='utf-8', newline='')
+    loss_columns = ['epoch', 'step', 'total_loss', 'av_loss', 'v_loss', 'a_loss', 'ia_loss',
+                    'kl_loss', 'cdl_loss', 'saliency_loss', 'cf_evaluator_loss',
+                    'cf_refine_loss', 'cf_oracle_gain', 'cf_change_rate', 'p_warm', 'cf_delta', 'cf_active']
+    loss_writer = csv.DictWriter(loss_file, fieldnames=loss_columns)
+    loss_writer.writeheader()
+    loss_file.flush()
+    print('Training losses: ' + loss_path, flush=True)
+    print('TensorBoard: ' + tb_writer.log_dir, flush=True)
     score_writer = open(os.path.join(model_dir, "eval_results.txt"), mode="w", encoding="utf-8")
     score_writera = open(os.path.join(model_dir, "eval_resultsa.txt"), mode="w", encoding="utf-8")
     score_writerv = open(os.path.join(model_dir, "eval_resultsv.txt"), mode="w", encoding="utf-8")
@@ -260,6 +276,7 @@ if configs.mode.lower() == 'train':
         sum_kl_loss=0
         sum_cdl_loss=0
         sum_valid=0
+        sum_total_loss = sum_saliency_loss = 0.0
         warm = exp_up.get_value(epoch)
         p_warm = p_up.get_value(epoch)
         cf_delta = (counterfactual_delta(epoch, configs.cf_start_epoch,
@@ -360,7 +377,9 @@ if configs.mode.lower() == 'train':
                 total_loss += configs.w_cdl * cdl_loss
                 sum_cdl_loss += cdl_loss.detach().item()
 
-            total_loss += configs.sa_lamb * (torch.sum(boola*as_loss)+avs_loss.sum()+vs_loss.sum())  # saliency loss
+            saliency_loss = torch.sum(boola*as_loss)+avs_loss.sum()+vs_loss.sum()
+            total_loss += configs.sa_lamb * saliency_loss  # saliency loss
+            sum_saliency_loss += saliency_loss.detach().item()
             total_loss += configs.kl_lamb * warm *(torch.sum(boola*kl_loss1)/(valid+1e-6)+kl_loss2.mean()) # kl loss
             total_loss += configs.ia_lamb * ga_loss             # Importantn-Aware Module loss 
             if cf_info is not None:
@@ -370,6 +389,7 @@ if configs.mode.lower() == 'train':
                 sum_cf_refine += cf_info['refine_loss'].detach().item()
                 sum_cf_gain += cf_info['oracle_gain'].mean().item()
                 sum_cf_changed += cf_info['index'].ne(0).float().mean().item()
+            sum_total_loss += total_loss.detach().item()
             optimizer.zero_grad()
             total_loss.backward()
             sum_ga_loss=sum_ga_loss+ga_loss.item()
@@ -378,48 +398,80 @@ if configs.mode.lower() == 'train':
             optimizer.step()
             scheduler.step()
             
-            if global_step % eval_period == 0 or global_step % num_train_batches == 0:
-                if global_step % num_train_batches == 0:
-                    tb_writer.add_scalar('av loss',sum_av_loss/num_train_batches,epoch)
-                    tb_writer.add_scalar('v loss',sum_v_loss/num_train_batches,epoch)
-                    tb_writer.add_scalar('a loss',sum_a_loss/num_train_batches,epoch)
-                    tb_writer.add_scalar('kl loss',sum_kl_loss/num_train_batches,epoch)
-                    tb_writer.add_scalar('cdl loss',sum_cdl_loss/num_train_batches,epoch)
-                    tb_writer.add_scalar('ga loss',sum_ga_loss/num_train_batches,epoch)
-                    if cf_active:
-                        tb_writer.add_scalar('cf/evaluator_loss', sum_cf_eval/num_train_batches, epoch)
-                        tb_writer.add_scalar('cf/refine_loss', sum_cf_refine/num_train_batches, epoch)
-                        tb_writer.add_scalar('cf/oracle_gain', sum_cf_gain/num_train_batches, epoch)
-                        tb_writer.add_scalar('cf/change_rate', sum_cf_changed/num_train_batches, epoch)
-                else:
-                    eval_period+=num_train_batches
-                if selection_loader is None:
-                    if cf_active and global_step % num_train_batches == 0:
-                        torch.save(model.state_dict(), os.path.join(model_dir, '{}_{}.t7'.format(
-                            configs.model_name, global_step)))
-                        filter_checkpoints(model_dir, suffix='t7', max_to_keep=3)
+            epoch_finished = global_step % num_train_batches == 0
+            if epoch_finished:
+                # Log every epoch independently of whether an evaluation loader exists.
+                n = num_train_batches
+                losses = dict(
+                    epoch=epoch + 1, step=global_step,
+                    total_loss=sum_total_loss/n, av_loss=sum_av_loss/n,
+                    v_loss=sum_v_loss/n, a_loss=sum_a_loss/n, ia_loss=sum_ga_loss/n,
+                    kl_loss=sum_kl_loss/n, cdl_loss=sum_cdl_loss/n, saliency_loss=sum_saliency_loss/n,
+                    cf_evaluator_loss=sum_cf_eval/n, cf_refine_loss=sum_cf_refine/n,
+                    cf_oracle_gain=sum_cf_gain/n, cf_change_rate=sum_cf_changed/n,
+                    p_warm=p_warm, cf_delta=cf_delta, cf_active=int(cf_active))
+                loss_writer.writerow(losses)
+                loss_file.flush()
+                fields = ('total_loss', 'av_loss', 'v_loss', 'a_loss', 'ia_loss',
+                          'kl_loss', 'cdl_loss', 'saliency_loss')
+                if configs.enable_cf:
+                    fields += ('cf_evaluator_loss', 'cf_refine_loss', 'cf_oracle_gain',
+                               'cf_change_rate', 'p_warm', 'cf_delta')
+                print('\n[Train] Epoch %3d/%3d | Step %d | ' % (epoch + 1, configs.epochs, global_step)
+                      + ' | '.join('%s: %.6f' % (key, losses[key]) for key in fields), flush=True)
+                # Keep old TensorBoard tags for existing plots and add total/saliency.
+                for tag, key in (('total loss', 'total_loss'), ('av loss', 'av_loss'),
+                                 ('v loss', 'v_loss'), ('a loss', 'a_loss'),
+                                 ('kl loss', 'kl_loss'), ('cdl loss', 'cdl_loss'),
+                                 ('ga loss', 'ia_loss'), ('saliency loss', 'saliency_loss')):
+                    tb_writer.add_scalar(tag, losses[key], epoch)
+                if configs.enable_cf:
+                    for tag, key in (('cf/evaluator_loss', 'cf_evaluator_loss'),
+                                     ('cf/refine_loss', 'cf_refine_loss'),
+                                     ('cf/oracle_gain', 'cf_oracle_gain'),
+                                     ('cf/change_rate', 'cf_change_rate')):
+                        tb_writer.add_scalar(tag, losses[key], epoch)
+                tb_writer.flush()
+
+            # Save latest CF checkpoint independent of the test-monitor score.
+            # Save before monitoring, so even a failed test cannot lose this epoch.
+            if monitor.save_latest(cf_active, epoch_finished):
+                torch.save(model.state_dict(), os.path.join(model_dir, '{}_{}.t7'.format(
+                    configs.model_name, global_step)))
+                filter_checkpoints(model_dir, suffix='t7', max_to_keep=3)
+
+            if evaluation_due(configs.enable_cf, global_step, num_train_batches, eval_period):
+                if not epoch_finished:
+                    eval_period += num_train_batches
+                if monitor.loader is None:
                     continue
                 model.eval()
-                r1i3, r1i5, r1i7, mi, score_str,score_stra ,score_strv = eval_test(model=model, data_loader=selection_loader, device=device,
-                                                            mode=selection_mode, epoch=epoch + 1, global_step=global_step,configs=configs)
-                print('\nEpoch: %2d | Step: %5d | r1i3: %.2f | r1i5: %.2f | r1i7: %.2f | mIoU: %.2f' % (
-                    epoch + 1, global_step, r1i3, r1i5, r1i7, mi), flush=True)
-                score_writer.write(score_str)
-                score_writer.flush()
-                score_writera.write(score_stra)
-                score_writera.flush()
-                score_writerv.write(score_strv)
-                score_writerv.flush()
-                if (not configs.enable_cf or cf_active) and r1i7 >= best_r1i7:
+                r1i3, r1i5, r1i7, mi, score_str,score_stra ,score_strv = eval_test(
+                    model=model, data_loader=monitor.loader, device=device,
+                    mode=monitor.split, epoch=epoch + 1, global_step=global_step, configs=configs)
+                print('\n[%s] Epoch: %2d | Step: %5d | r1i3: %.2f | r1i5: %.2f | r1i7: %.2f | mIoU: %.2f' % (
+                    monitor.split, epoch + 1, global_step, r1i3, r1i5, r1i7, mi), flush=True)
+                # Preserve the original score format while identifying the split.
+                for writer, score in ((score_writer, score_str), (score_writera, score_stra),
+                                      (score_writerv, score_strv)):
+                    writer.write(score + 'Evaluation split: ' + monitor.split + '\n')
+                    writer.flush()
+                for tag, value in (('R1@0.3', r1i3), ('R1@0.5', r1i5),
+                                   ('R1@0.7', r1i7), ('mIoU', mi)):
+                    tb_writer.add_scalar(monitor.split + '/' + tag, value, global_step)
+                tb_writer.flush()
+                if monitor.save_best(configs.enable_cf, cf_active, r1i7, best_r1i7):
                     best_r1i7 = r1i7
-                    torch.save(model.state_dict(), os.path.join(model_dir, '{}_{}.t7'.format(configs.model_name,
-                                                                                            global_step)))
+                    torch.save(model.state_dict(), os.path.join(model_dir, '{}_{}.t7'.format(
+                        configs.model_name, global_step)))
                     filter_checkpoints(model_dir, suffix='t7', max_to_keep=3)
-                model.train()          
+                model.train()
 
     score_writer.close()
     score_writera.close()
     score_writerv.close()
+    loss_file.close()
+    tb_writer.close()
 elif configs.mode.lower() == 'test':
     # if configs.test_path != None:
     #     model_dir = configs.test_path
@@ -440,4 +492,5 @@ elif configs.mode.lower() == 'test':
     print("\x1b[1;31m" + "Rank@1, IoU=0.5:\t{:.2f}".format(r1i5) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "Rank@1, IoU=0.7:\t{:.2f}".format(r1i7) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "{}:\t{:.2f}".format("mean IoU".ljust(15), mi) + "\x1b[0m", flush=True)
+
 

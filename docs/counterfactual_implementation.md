@@ -184,17 +184,18 @@ L_total = L_IMG + cf_eval_lamb * L_evaluator + cf_refine_lamb * L_refine
 
 - 两种模型 `IMGNet` 和 `IMGNet4VLM` 都混入 `CounterfactualMixin`。原始 forward 十元素元组不变；`return_cf=True` 时外层返回 `(outputs, cf_info)`，warm-up 或关闭 CF 时 cf_info=None。
 - 启用 CF 时训练 forward 的 AV 输出是被选分支的输出，cf_info 同时包含 factual_av、evaluator_loss、refine_loss、oracle_gain、selected_p、index、p0、predicted_gain、delta。测试 forward 不接收 cf_labels，不计算 oracle_gain/evaluator_loss/refine_loss。
-- CF 开启的训练使用验证集选 R@1 IoU=0.7 最优 checkpoint（只保存 CF 已启用的阶段）。没有 validation split 的原数据集仅在每个 active epoch 结束保存最新的 checkpoint，不以测试指标进行选择；训练完成后再独立执行 mode=test。关闭 CF 时保留原基线历史的测试集选 ckpt 行为（不建议作为严谨论文评估协议）。
+- CF 开启后每个完整 epoch 结束评估一次：有验证集时评估验证集并选 R@1 IoU=0.7 最优 checkpoint（只保存 CF 已启用的阶段）；无验证集（例如原 Charades）时默认评估测试集供训练监控，输出明确标为 test-monitor，但不使用该指标选择 checkpoint，只在 active epoch 结束保存最新 checkpoint。若需严格不在训练期间查看测试集，设置 `--cf_no_test_monitor`，仍保存最新 active checkpoint，训练完成后独立执行 mode=test。关闭 CF 时保留原基线评估间隔及测试集选 ckpt 行为（不建议作为严谨论文评估协议）。
 - checkpoint 持久化当前 active_delta 与评价器权重；独立测试加载保存的 configs.json 与 checkpoint。旧 checkpoint 默认仍能 strict 加载，但不能把无评价器的旧权重当成已训练的 CF checkpoint。
 - 测试模式依据实际文本特征选择 IMGNet 或 IMGNet4VLM，修正原测试模式总实例化 IMGNet 的问题。
 - 选择器在测试时完全不读取起止位置标签；`eval_test` 的 GT 时间戳仅用于计算最终指标。保存预测时记录 cf_p0、cf_p_local、cf_p_event、cf_p_global、cf_index、cf_predicted_gain、cf_delta；评价日志报告 CF correction rate。
-- TensorBoard 新增 cf/delta、cf/evaluator_loss、cf/refine_loss、cf/oracle_gain、cf/change_rate。其中后三项训练曲线按照 batch 均值统计，不是严格按数据集样本数加权的指标。
+- 每个 epoch 独立记录终端损失与 checkpoint 目录内的 `train_losses.csv`，含原始 AV/V/A、IA、KL、CDL、saliency、total loss、CF evaluator/refine、oracle gain、change rate、p_warm、delta、cf_active。训练 loss 均为 batch 均值；total loss 为实际加权目标，分项为原始统计量。TensorBoard 保留原 loss tag，新增 total/saliency loss 和 cf/delta、cf/evaluator_loss、cf/refine_loss、cf/oracle_gain、cf/change_rate；warm-up 阶段 CF 分项为 0，评估指标单独使用 val/test-monitor/test 命名。原 eval_results.txt、eval_resultsa.txt、eval_resultsv.txt 持续记录评估结果并标明 split。
 
 ## 8. 使用方法
 
 | 参数 | 默认 | 含义 |
 |---|---:|---|
 | `--enable_cf` | false | 新功能显式开启 |
+| `--cf_no_test_monitor` | false | 无验证集时关闭每轮测试监控，不改变 latest checkpoint 保存 |
 | `--cf_start_epoch` | 10 | 零基索引，必须 >=10，训练 epochs 必须大于此值 |
 | `--cf_beta` | 0.9 | 指数调度系数，0 <= beta <1 |
 | `--cf_delta_max` | 0.5 | 相对扰动上界，(0,1] |
@@ -271,3 +272,4 @@ python -m compileall -q main.py model warm_up.py util/runner_utils.py tests/test
 | `main.py` | CLI、phase gate、原训练损失及 CF 损失、checkpoint 策略 |
 | `util/runner_utils.py` | 无标签推理与输出选择诊断 |
 | `tests/test_counterfactual.py` | 调度、搜索、梯度、数据形状和完整模型消融相关测试 |
+
