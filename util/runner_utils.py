@@ -80,6 +80,7 @@ def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=N
     count_v=0
     sum_a=0
     sum_v=0
+    cf_count = cf_changed = 0
     # dic=dict()
 
     with torch.no_grad():
@@ -94,14 +95,24 @@ def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=N
             query_mask = (torch.zeros_like(word_ids) != word_ids).float().to(device)
             video_mask = convert_length_to_mask(vfeat_lens).to(device)
             
-            s_labels, e_labels = s_labels.to(device), e_labels.to(device)
-            if tfeats==None:
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,parama = model(word_ids, char_ids, vfeats, video_mask, afeats,query_mask,1)
+            # Evaluation never passes labels to the counterfactual evaluator.
+            if tfeats is None:
+                outputs, cf_info = model(word_ids, char_ids, vfeats, video_mask, afeats,
+                                         query_mask, 1, return_cf=True)
             else:
                 tfeats, tfeat_lens = tfeats.to(device), tfeat_lens.to(device)
                 text_mask = convert_length_to_mask(tfeat_lens).to(device)
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,parama = model(vfeats, video_mask, afeats,tfeats, text_mask,1)
-    
+                outputs, cf_info = model(vfeats, video_mask, afeats, tfeats, text_mask,
+                                         1, return_cf=True)
+            (start_logits_av, end_logits_av, start_logits_v, end_logits_v,
+             start_logits_a, end_logits_a, v_score, a_score, av_score, parama) = outputs
+            if cf_info is not None:
+                cf_p0 = cf_info['p0'].cpu().tolist()
+                cf_p = cf_info['selected_p'].cpu().tolist()
+                cf_index = cf_info['index'].cpu().tolist()
+                cf_gain = cf_info['predicted_gain'].cpu().tolist()
+                cf_count += len(cf_index)
+                cf_changed += sum(index != 0 for index in cf_index)
 
             count+=start_logits_av.shape[0]
 
@@ -126,7 +137,8 @@ def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=N
             start_indicesv = start_indicesv.cpu().numpy()
             end_indicesv = end_indicesv.cpu().numpy()
             
-            for record, start_index, end_index,start_indexa, end_indexa,start_indexv, end_indexv in zip(records, start_indices, end_indices, start_indicesa, end_indicesa, start_indicesv, end_indicesv):
+            for row, (record, start_index, end_index, start_indexa, end_indexa, start_indexv, end_indexv) in enumerate(
+                    zip(records, start_indices, end_indices, start_indicesa, end_indicesa, start_indicesv, end_indicesv)):
                 
                 start_time, end_time = index_to_time(start_index, end_index, record["v_len"], record["duration"])
                 iou = calculate_iou(i0=[start_time, end_time], i1=[record["s_time"], record["e_time"]])
@@ -145,6 +157,12 @@ def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=N
 
                 rec[-1]['v_pre_s'] = start_time
                 rec[-1]['v_pre_e'] = end_time
+                if cf_info is not None:
+                    p_l, p_e, p_g = cf_p[row]
+                    rec[-1].update(cf_p0=cf_p0[row], cf_p_local=p_l,
+                                   cf_p_event=p_e, cf_p_global=p_g,
+                                   cf_index=cf_index[row], cf_predicted_gain=cf_gain[row],
+                                   cf_delta=cf_info['delta'])
 
     if configs != None and configs.save_predictions != None:
         with open(configs.save_predictions, 'wb') as f:
@@ -170,6 +188,8 @@ def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=N
     score_str += "Rank@1, IoU=0.5: {:.2f}\t".format(r1i5)
     score_str += "Rank@1, IoU=0.7: {:.2f}\t".format(r1i7)
     score_str += "mean IoU: {:.2f}\n".format(mi)
+    if cf_count:
+        score_str += "CF correction rate: {:.2f}%\n".format(100.0 * cf_changed / cf_count)
 
     score_stra = "Epoch {}, Step {}:\n".format(epoch, global_step)
     score_stra += "Rank@1, IoU=0.3: {:.2f}\t".format(r1i3a)
@@ -211,4 +231,5 @@ def grader(start_logits_av, end_logits_av, \
         rho[i] = torch.sigmoid(torch.log((s_av[i] + eps) / (s_v[i] + eps)))
     
     return rho, s_av, s_v
+
 

@@ -219,13 +219,12 @@ class ParameterFusion(nn.Module):
         self.layer_norm1 = nn.LayerNorm(dim, eps=1e-6)
         self.layer_norm2 = nn.LayerNorm(dim, eps=1e-6)
     
-    def forward(self, video_features,audio_features,ap,mask):
-            
-        fusion = (1-ap)*self.layer_norm1(video_features)+ap*self.layer_norm2(audio_features)
-        
+    def normalized_modalities(self, video_features, audio_features):
+        return self.layer_norm1(video_features), self.layer_norm2(audio_features)
 
-        
-        return fusion
+    def forward(self, video_features,audio_features,ap,mask):
+        video, audio = self.normalized_modalities(video_features, audio_features)
+        return (1-ap)*video+ap*audio
 
 
 
@@ -992,7 +991,7 @@ class LocalAudioFusion(nn.Module):
 
         self.fusion= ParameterFusion(dim=dim)
 
-    def forward(self, v,a,ap,va_mask):
+    def modalities(self, v, a, va_mask):
         la = a.transpose(1, 2)
         la = [F.relu(conv_block(la)) for conv_block in self.conv_blocka]
         la = torch.cat(la,1)
@@ -1005,9 +1004,11 @@ class LocalAudioFusion(nn.Module):
         lv = lv.transpose(1, 2)
         lv = self.downsamplev(lv)
 
-        av = self.fusion(lv,la,ap,va_mask)
+        return lv, la
 
-        return av
+    def forward(self, v, a, ap, va_mask):
+        lv, la = self.modalities(v, a, va_mask)
+        return self.fusion(lv, la, ap, va_mask)
 class EventAudioFusion(nn.Module):
     def __init__(self, dim,num_heads,event_num,slot_layers,  drop_rate=0.0):
         super(EventAudioFusion, self).__init__()  
@@ -1021,8 +1022,7 @@ class EventAudioFusion(nn.Module):
         self.fusion= ParameterFusion(dim=dim)
 
 
-    def forward(self, v,a,ap,va_mask):
-        
+    def modalities(self, v, a, va_mask):
         even_a = self.slot_attentiona(a, va_mask)
         even_v = self.slot_attentionv(v, va_mask)
 
@@ -1031,9 +1031,11 @@ class EventAudioFusion(nn.Module):
         na,_ = self.cross_transformer_a(a,even_a,va_mask.unsqueeze(1),newa_mask.unsqueeze(1))
         nv,_ = self.cross_transformer_v(v,even_v,va_mask.unsqueeze(1),newa_mask.unsqueeze(1))
 
-        av=self.fusion(nv,na,ap,va_mask)
-        
-        return av
+        return nv, na
+
+    def forward(self, v, a, ap, va_mask):
+        nv, na = self.modalities(v, a, va_mask)
+        return self.fusion(nv, na, ap, va_mask)
 
 class Simple_GatedAttention(nn.Module):
     def __init__(self, embed_dim):
@@ -1088,8 +1090,7 @@ class GlobalAudioFusion(nn.Module):
         
 
 
-    def forward(self,v,a,ap,va_mask):
-        
+    def modalities(self, v, a, va_mask):
         ga = self.global_audio(a,va_mask).unsqueeze(1).expand(-1, v.shape[1], -1)
         gv = self.global_video(v,va_mask).unsqueeze(1).expand(-1, v.shape[1], -1)
 
@@ -1097,9 +1098,11 @@ class GlobalAudioFusion(nn.Module):
         nv = self.downsamplev(torch.cat([gv,v],dim=-1))
 
 
-        av=self.fusion(nv,na,ap,va_mask)
+        return nv, na
 
-        return av
+    def forward(self, v, a, ap, va_mask):
+        nv, na = self.modalities(v, a, va_mask)
+        return self.fusion(nv, na, ap, va_mask)
 
 
 class MultiScaleFusion(nn.Module):
@@ -1168,4 +1171,5 @@ class MultiScaleFusion2(nn.Module):
         f=pad_packed_sequence(f,batch_first=True)[0]
         # f=self.fusion(f)
         return f
+
 

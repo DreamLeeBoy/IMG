@@ -4,7 +4,8 @@ import torch.nn.functional as F
 from model.layers import CrossMultiHeadAttentionBlock, DownSample,Embedding, ParameterPredictor,VisualProjection,CQAttention,MultiScaleFusion,ConvBlockEncoder,HighLightLayer, \
     ConditionedPredictor,PositionalEmbedding, WeightedPool,FeatureEncoder, LocalAudioFusion,EventAudioFusion,GlobalAudioFusion,Encoder, \
             FusionLayerAV, SequentialQueryAttention, PositionalEncoding, VideoTextConcatenate,MultiHeadAttentionBlock
-from transformers import AdamW, get_linear_schedule_with_warmup
+from transformers import get_linear_schedule_with_warmup
+from model.counterfactual import CounterfactualMixin
 import random
 from IPython import embed
 import numpy as np
@@ -28,7 +29,7 @@ def get_mean_feature(feature,mask):
         mean_feature[i]=torch.mean(feature[i][:int(length[i])],dim=0)
     return mean_feature
 
-class IMGNet(nn.Module):
+class IMGNet(CounterfactualMixin, nn.Module):
     def __init__(self, configs, word_vectors):
         super(IMGNet, self).__init__()
         self.configs = configs
@@ -77,6 +78,7 @@ class IMGNet(nn.Module):
         self.down_sample = MultiScaleFusion(dim=configs.dim,layers=configs.layers,drop_rate=configs.drop_rate)
         
         self.init_parameters()
+        self._init_counterfactual(configs)
 
     def init_parameters(self):
         def init_weights(m):
@@ -88,7 +90,7 @@ class IMGNet(nn.Module):
                 m.reset_parameters()
         self.apply(init_weights)
 
-    def forward(self, word_ids, char_ids, video_features, va_mask, audio_features,q_mask,p_warm):
+    def forward(self, word_ids, char_ids, video_features, va_mask, audio_features,q_mask,p_warm,cf_labels=None,return_cf=False):
         #ENC
         video_features = self.video_affine(video_features)
         audio_features = self.audio_affine(audio_features)
@@ -121,17 +123,14 @@ class IMGNet(nn.Module):
 
         ap,o_ap = self.PPmodule(vt_features,at_features,va_mask,p_warm)
 
-        fuse1 =  self.local_audio_fusion(vt_features,at_features,ap,va_mask)
-        fuse2 = self.event_audio_fusion(vt_features,at_features,ap,va_mask)
-        fuse3 =  self.global_audio_fusion(vt_features,at_features,ap,va_mask)
-        fuse = self.down_sample(fuse1,fuse2,fuse3,va_mask)
-        av_score=self.saliency_proj_av(fuse).squeeze(-1)
-
-
-        start_logits_av, end_logits_av = self.predictor_av(fuse, mask=va_mask)
+        (start_logits_av, end_logits_av, av_score), cf_info = self._forward_av(
+            vt_features, at_features, ap, va_mask, cf_labels)
         start_logits_v, end_logits_v = self.predictor_v(vt_features, mask=va_mask)
         start_logits_a, end_logits_a = self.predictor_a(at_features, mask=va_mask)
-        return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1)
+        outputs = (start_logits_av, end_logits_av, start_logits_v, end_logits_v,
+                   start_logits_a, end_logits_a, v_score, a_score, av_score,
+                   o_ap.squeeze(1).squeeze(-1))
+        return (outputs, cf_info) if return_cf else outputs
         
     def extract_index(self, start_logits, end_logits):
         return self.predictor_v.extract_index(start_logits=start_logits, end_logits=end_logits)
@@ -201,7 +200,7 @@ class IMGNet(nn.Module):
         return ((start_loss_a + end_loss_a)*mask + (start_loss_v+end_loss_v)+ (start_loss_av+end_loss_av)).mean()
 
 
-class IMGNet4VLM(nn.Module):
+class IMGNet4VLM(CounterfactualMixin, nn.Module):
     def __init__(self, configs, word_vectors):
         super(IMGNet4VLM, self).__init__()
         self.configs = configs
@@ -247,6 +246,7 @@ class IMGNet4VLM(nn.Module):
         self.down_sample = MultiScaleFusion(dim=configs.dim,layers=configs.layers,drop_rate=configs.drop_rate)
         
         self.init_parameters()
+        self._init_counterfactual(configs)
 
     def init_parameters(self):
         def init_weights(m):
@@ -258,7 +258,7 @@ class IMGNet4VLM(nn.Module):
                 m.reset_parameters()
         self.apply(init_weights)
 
-    def forward(self, video_features, va_mask, audio_features,text_features,q_mask,p_warm):
+    def forward(self, video_features, va_mask, audio_features,text_features,q_mask,p_warm,cf_labels=None,return_cf=False):
         #ENC
         video_features = self.video_affine(video_features)
         audio_features = self.audio_affine(audio_features)
@@ -291,17 +291,14 @@ class IMGNet4VLM(nn.Module):
 
         ap,o_ap = self.PPmodule(vt_features,at_features,va_mask,p_warm)
 
-        fuse1 =  self.local_audio_fusion(vt_features,at_features,ap,va_mask)
-        fuse2 = self.event_audio_fusion(vt_features,at_features,ap,va_mask)
-        fuse3 =  self.global_audio_fusion(vt_features,at_features,ap,va_mask)
-        fuse = self.down_sample(fuse1,fuse2,fuse3,va_mask)
-        av_score=self.saliency_proj_av(fuse).squeeze(-1)
-
-
-        start_logits_av, end_logits_av = self.predictor_av(fuse, mask=va_mask)
+        (start_logits_av, end_logits_av, av_score), cf_info = self._forward_av(
+            vt_features, at_features, ap, va_mask, cf_labels)
         start_logits_v, end_logits_v = self.predictor_v(vt_features, mask=va_mask)
         start_logits_a, end_logits_a = self.predictor_a(at_features, mask=va_mask)
-        return start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,o_ap.squeeze(1).squeeze(-1)
+        outputs = (start_logits_av, end_logits_av, start_logits_v, end_logits_v,
+                   start_logits_a, end_logits_a, v_score, a_score, av_score,
+                   o_ap.squeeze(1).squeeze(-1))
+        return (outputs, cf_info) if return_cf else outputs
         
     def extract_index(self, start_logits, end_logits):
         return self.predictor_v.extract_index(start_logits=start_logits, end_logits=end_logits)

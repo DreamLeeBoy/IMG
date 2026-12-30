@@ -17,7 +17,7 @@ import numpy as np
 import faulthandler
 from IPython import embed
 from torch.utils.tensorboard import SummaryWriter
-from warm_up import ExpUp
+from warm_up import ExpUp, counterfactual_delta
 
 
 faulthandler.enable()
@@ -32,6 +32,18 @@ parser.add_argument('--gaussian_sigma', type=float, default=None,
                     help='fixed global Gaussian bandwidth; required when gaussian CDL is enabled')
 parser.add_argument('--test_path', type=str, default=None, help='the path of the trained model when testing')
 parser.add_argument("--save_predictions",type=str,default=None,help='the path to save predictions')
+# Counterfactual search is opt-in: baseline configurations/checkpoints remain valid.
+parser.add_argument('--enable_cf', action='store_true', help='enable joint multi-granularity counterfactual search')
+parser.add_argument('--cf_start_epoch', type=int, default=10, help='zero-based epoch of first intervention (>= 10)')
+parser.add_argument('--cf_beta', type=float, default=0.9, help='epoch-wise exponential search-radius schedule')
+parser.add_argument('--cf_delta_max', type=float, default=0.5, help='upper bound of relative perturbation radius')
+parser.add_argument('--cf_ramp_epochs', type=int, default=20, help='hold radius after this many active epochs; 0 keeps expanding')
+parser.add_argument('--cf_chunk_size', type=int, default=3, help='candidates decoded per search chunk')
+parser.add_argument('--cf_margin', type=float, default=0.0, help='minimum positive net gain required to intervene')
+parser.add_argument('--cf_l1', type=float, default=0.0, help='optional L1 intervention penalty')
+parser.add_argument('--cf_eval_lamb', type=float, default=1.0, help='weight of gain evaluator regression')
+parser.add_argument('--cf_refine_lamb', type=float, default=1.0, help='weight of selected counterfactual CE')
+
 
 # data parameters
 parser.add_argument('--save_dir', type=str, default='datasets', help='path to save processed dataset')
@@ -78,6 +90,26 @@ parser.add_argument('--kl_lamb', type=float, default=10, help='KD lamb')
 parser.add_argument('--slot_layers', type=int, default=3, help='slotAtt layers')
 parser.add_argument('--max_n', type=int, default=2, help='saliency num')
 configs = parser.parse_args()
+def validate_cf_config(config):
+    if config.enable_cf:
+        try:
+            counterfactual_delta(0, config.cf_start_epoch, config.cf_beta, config.cf_delta_max, config.cf_ramp_epochs)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if config.cf_chunk_size < 1:
+            parser.error('--cf_chunk_size must be positive')
+        for name in ('cf_margin', 'cf_l1', 'cf_eval_lamb', 'cf_refine_lamb'):
+            value = getattr(config, name)
+            if not math.isfinite(value) or value < 0:
+                parser.error('--' + name + ' must be finite and non-negative')
+        if config.cf_eval_lamb == 0 and config.mode.lower() == 'train':
+            parser.error('--cf_eval_lamb must be positive to train the inference evaluator')
+        if config.mode.lower() == 'train' and config.epochs <= config.cf_start_epoch:
+            parser.error('counterfactual training requires epochs > cf_start_epoch')
+
+validate_cf_config(configs)
+if configs.enable_cf and configs.suffix is None:
+    configs.suffix = 'cf'  # avoid writing into an unsuffixed baseline directory
 if configs.w_cdl < 0.0:
     parser.error('--w_cdl must be non-negative')
 if configs.cdl_type == 'gaussian' and configs.w_cdl > 0.0:
@@ -181,17 +213,22 @@ device = torch.device(cuda_str if torch.cuda.is_available() else 'cpu')
 # create model dir
 home_dir = os.path.join(configs.model_dir, '_'.join([configs.model_name, configs.task,configs.visual_features,
                                                      'v_'+str(configs.max_pos_len), 'a_'+str(configs.max_pos_len_a)]))
-tb_writer=SummaryWriter(log_dir="runs/"+home_dir)
+log_dir = "runs/" + home_dir
 if configs.suffix is not None:
     home_dir = home_dir + '_' + configs.suffix
+# Separate CF experiment logs as well as checkpoints.
+tb_writer = SummaryWriter(log_dir=("runs/" + home_dir if configs.enable_cf else log_dir))
 model_dir = os.path.join(home_dir, "model")
 
 
 # train and test
 if configs.mode.lower() == 'train':
+    if configs.enable_cf and os.path.isdir(model_dir) and any(
+            name.endswith('.t7') for name in os.listdir(model_dir)):
+        raise ValueError('CF checkpoint directory is not empty; choose a new --suffix')
     if not os.path.exists(model_dir):
         os.makedirs(model_dir)
-    eval_period = num_train_batches // 2
+    eval_period = max(1, num_train_batches // 2)
     save_json(vars(configs), os.path.join(model_dir, 'configs.json'), sort_keys=True, save_pretty=True)
     # build model
     if text_features==None:
@@ -201,6 +238,12 @@ if configs.mode.lower() == 'train':
     optimizer, scheduler = build_optimizer_and_scheduler(model, configs=configs) # warm_up and weight_reduce are related to num_train_steps
     # start training
     best_r1i7 = -1.0
+    # Never choose CF checkpoints using test ground truth. Some original
+    # datasets have no val split; for them save the latest active epoch.
+    selection_loader = val_loader if configs.enable_cf else test_loader
+    selection_mode = 'val' if configs.enable_cf else 'test'
+    if configs.enable_cf and selection_loader is None:
+        print('CF: no validation split; save latest active epoch, test only in --mode test.', flush=True)
     score_writer = open(os.path.join(model_dir, "eval_results.txt"), mode="w", encoding="utf-8")
     score_writera = open(os.path.join(model_dir, "eval_resultsa.txt"), mode="w", encoding="utf-8")
     score_writerv = open(os.path.join(model_dir, "eval_resultsv.txt"), mode="w", encoding="utf-8")
@@ -219,6 +262,16 @@ if configs.mode.lower() == 'train':
         sum_valid=0
         warm = exp_up.get_value(epoch)
         p_warm = p_up.get_value(epoch)
+        cf_delta = (counterfactual_delta(epoch, configs.cf_start_epoch,
+                                         configs.cf_beta, configs.cf_delta_max, configs.cf_ramp_epochs)
+                    if configs.enable_cf else 0.0)
+        cf_active = cf_delta > 0.0
+        if cf_active:
+            p_warm = 1.0
+        model.set_cf_delta(cf_delta)
+        sum_cf_eval = sum_cf_refine = sum_cf_gain = sum_cf_changed = 0.0
+        if configs.enable_cf:
+            tb_writer.add_scalar('cf/delta', cf_delta, epoch)
         for data in tqdm(train_loader, total=num_train_batches, desc='Epoch %3d / %3d' % (epoch + 1, configs.epochs)):
             # len(train_loader) batches
             global_step += 1
@@ -236,14 +289,23 @@ if configs.mode.lower() == 'train':
             query_mask = (torch.zeros_like(word_ids) != word_ids).float().to(device)
             video_mask = convert_length_to_mask(vfeat_lens).to(device)
             # compute logits
-            if tfeats!=None:
+            cf_kwargs = (dict(cf_labels=(s_labels, e_labels), return_cf=True)
+                         if cf_active else {})
+            if tfeats is not None:
                 tfeats, tfeat_lens = tfeats.to(device), tfeat_lens.to(device)
                 text_mask = convert_length_to_mask(tfeat_lens).to(device)
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a = \
-                    model(vfeats, video_mask, afeats,tfeats, text_mask,p_warm)
+                outputs = model(vfeats, video_mask, afeats, tfeats, text_mask, p_warm, **cf_kwargs)
             else:
-                start_logits_av, end_logits_av,start_logits_v, end_logits_v,start_logits_a, end_logits_a,v_score,a_score,av_score,param_a = \
-                    model(word_ids, char_ids, vfeats, video_mask, afeats, query_mask,p_warm)
+                outputs = model(word_ids, char_ids, vfeats, video_mask, afeats, query_mask, p_warm, **cf_kwargs)
+            cf_info = None
+            if cf_active:
+                outputs, cf_info = outputs
+            (start_logits_av, end_logits_av, start_logits_v, end_logits_v,
+             start_logits_a, end_logits_a, v_score, a_score, av_score, param_a) = outputs
+            if cf_info is not None:
+                # Keep original IMG and CDL/KD/saliency objectives on the factual
+                # branch. The selected counterfactual has its own CE objective.
+                start_logits_av, end_logits_av, av_score = cf_info['factual_av']
 
             loc_loss_av = model.compute_loss(start_logits_av, end_logits_av, s_labels, e_labels)
             loc_loss_v = model.compute_loss(start_logits_v, end_logits_v, s_labels, e_labels)
@@ -301,6 +363,13 @@ if configs.mode.lower() == 'train':
             total_loss += configs.sa_lamb * (torch.sum(boola*as_loss)+avs_loss.sum()+vs_loss.sum())  # saliency loss
             total_loss += configs.kl_lamb * warm *(torch.sum(boola*kl_loss1)/(valid+1e-6)+kl_loss2.mean()) # kl loss
             total_loss += configs.ia_lamb * ga_loss             # Importantn-Aware Module loss 
+            if cf_info is not None:
+                total_loss += (configs.cf_eval_lamb * cf_info['evaluator_loss']
+                               + configs.cf_refine_lamb * cf_info['refine_loss'])
+                sum_cf_eval += cf_info['evaluator_loss'].detach().item()
+                sum_cf_refine += cf_info['refine_loss'].detach().item()
+                sum_cf_gain += cf_info['oracle_gain'].mean().item()
+                sum_cf_changed += cf_info['index'].ne(0).float().mean().item()
             optimizer.zero_grad()
             total_loss.backward()
             sum_ga_loss=sum_ga_loss+ga_loss.item()
@@ -317,11 +386,22 @@ if configs.mode.lower() == 'train':
                     tb_writer.add_scalar('kl loss',sum_kl_loss/num_train_batches,epoch)
                     tb_writer.add_scalar('cdl loss',sum_cdl_loss/num_train_batches,epoch)
                     tb_writer.add_scalar('ga loss',sum_ga_loss/num_train_batches,epoch)
+                    if cf_active:
+                        tb_writer.add_scalar('cf/evaluator_loss', sum_cf_eval/num_train_batches, epoch)
+                        tb_writer.add_scalar('cf/refine_loss', sum_cf_refine/num_train_batches, epoch)
+                        tb_writer.add_scalar('cf/oracle_gain', sum_cf_gain/num_train_batches, epoch)
+                        tb_writer.add_scalar('cf/change_rate', sum_cf_changed/num_train_batches, epoch)
                 else:
                     eval_period+=num_train_batches
+                if selection_loader is None:
+                    if cf_active and global_step % num_train_batches == 0:
+                        torch.save(model.state_dict(), os.path.join(model_dir, '{}_{}.t7'.format(
+                            configs.model_name, global_step)))
+                        filter_checkpoints(model_dir, suffix='t7', max_to_keep=3)
+                    continue
                 model.eval()
-                r1i3, r1i5, r1i7, mi, score_str,score_stra ,score_strv = eval_test(model=model, data_loader=test_loader, device=device,
-                                                            mode='test', epoch=epoch + 1, global_step=global_step,configs=configs)
+                r1i3, r1i5, r1i7, mi, score_str,score_stra ,score_strv = eval_test(model=model, data_loader=selection_loader, device=device,
+                                                            mode=selection_mode, epoch=epoch + 1, global_step=global_step,configs=configs)
                 print('\nEpoch: %2d | Step: %5d | r1i3: %.2f | r1i5: %.2f | r1i7: %.2f | mIoU: %.2f' % (
                     epoch + 1, global_step, r1i3, r1i5, r1i7, mi), flush=True)
                 score_writer.write(score_str)
@@ -330,7 +410,7 @@ if configs.mode.lower() == 'train':
                 score_writera.flush()
                 score_writerv.write(score_strv)
                 score_writerv.flush()
-                if r1i7 >= best_r1i7:
+                if (not configs.enable_cf or cf_active) and r1i7 >= best_r1i7:
                     best_r1i7 = r1i7
                     torch.save(model.state_dict(), os.path.join(model_dir, '{}_{}.t7'.format(configs.model_name,
                                                                                             global_step)))
@@ -348,7 +428,9 @@ elif configs.mode.lower() == 'test':
     pre_configs = load_json(os.path.join(model_dir, "configs.json"))
     parser.set_defaults(**pre_configs)
     configs = parser.parse_args()
-    model = IMGNet(configs=configs, word_vectors=dataset['word_vector']).to(device)
+    validate_cf_config(configs)
+    model_cls = IMGNet if text_features is None else IMGNet4VLM
+    model = model_cls(configs=configs, word_vectors=dataset['word_vector']).to(device)
     filename=get_last_checkpoint(model_dir)
     model.load_state_dict(torch.load(filename,map_location=device),strict=True)
     model.eval()
@@ -358,3 +440,4 @@ elif configs.mode.lower() == 'test':
     print("\x1b[1;31m" + "Rank@1, IoU=0.5:\t{:.2f}".format(r1i5) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "Rank@1, IoU=0.7:\t{:.2f}".format(r1i7) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "{}:\t{:.2f}".format("mean IoU".ljust(15), mi) + "\x1b[0m", flush=True)
+

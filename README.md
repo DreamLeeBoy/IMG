@@ -88,3 +88,18 @@ Change the config `model_name` in `main.py` to the model_name of `your checkpoin
 
 
 
+
+
+## Multi-granularity counterfactual fusion (Gaussian-v3)
+
+The optional `--enable_cf` path preserves the original PPModule warm-up,
+constructs 26 joint interventions plus the factual audio-weight triple, and
+learns an evaluator for label-free inference. The search radius is scheduled by
+epoch; without this flag training remains the original IMG path.
+
+Implementation details, equations, tensor shapes, commands, test coverage and
+limitations: [多粒度反事实融合实现文档](docs/counterfactual_implementation.md).
+
+```bash
+python -m unittest discover -s tests -p 'test_counterfactual.py' -v
+```
