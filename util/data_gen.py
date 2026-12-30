@@ -223,7 +223,7 @@ def gen_or_load_dataset(configs,new_json,old_json):
     if configs.suffix is None:
         save_path = os.path.join(configs.save_dir,'_'.join([configs.task,configs.visual_features,str(configs.max_pos_len)]) +'.pkl')
     else:
-        save_path = os.path.join(configs.save_dir,'_'.join([configs.task,configs.visual_features,str(configs.max_pos_len),suffix])+'.pkl')
+        save_path = os.path.join(configs.save_dir,'_'.join([configs.task,configs.visual_features,str(configs.max_pos_len),configs.suffix])+'.pkl')
     if os.path.exists(save_path):
         dataset = load_pickle(save_path)
         return dataset
