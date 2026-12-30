@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from model.losses import drainage_mode
 from model.layers import CrossMultiHeadAttentionBlock, DownSample,Embedding, ParameterPredictor,VisualProjection,CQAttention,MultiScaleFusion,ConvBlockEncoder,HighLightLayer, \
     ConditionedPredictor,PositionalEmbedding, WeightedPool,FeatureEncoder, LocalAudioFusion,EventAudioFusion,GlobalAudioFusion,Encoder, \
             FusionLayerAV, SequentialQueryAttention, PositionalEncoding, VideoTextConcatenate,MultiHeadAttentionBlock
@@ -79,7 +80,7 @@ class IMGNet(nn.Module):
         self.init_parameters()
         # Create new heads after the original initialization, so existing
         # parameters are initialized identically for a fixed seed.
-        if getattr(configs, 'w_gdrainage', 0.0) > 0.0:
+        if drainage_mode(configs) is not None:
             for predictor in (self.predictor_av, self.predictor_v, self.predictor_a):
                 predictor.enable_drainage(configs.dim)
 
@@ -257,7 +258,7 @@ class IMGNet4VLM(nn.Module):
         self.init_parameters()
         # Create new heads after the original initialization, so existing
         # parameters are initialized identically for a fixed seed.
-        if getattr(configs, 'w_gdrainage', 0.0) > 0.0:
+        if drainage_mode(configs) is not None:
             for predictor in (self.predictor_av, self.predictor_v, self.predictor_a):
                 predictor.enable_drainage(configs.dim)
 

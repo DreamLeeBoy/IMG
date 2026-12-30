@@ -8,7 +8,7 @@ import torch.utils.data
 import torch.backends.cudnn
 from tqdm import tqdm
 from util.data_util import index_to_time
-from model.losses import drainage_probability
+from model.losses import drainage_probability, drainage_mode
 import pickle
 import json
 
@@ -85,7 +85,8 @@ def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=N
     sum_v=0
     # dic=dict()
 
-    use_drainage = getattr(configs, 'w_gdrainage', 0.0) > 0.0
+    mode_drainage = drainage_mode(configs)
+    use_drainage = mode_drainage is not None
     drainage_keys = ('av_start', 'av_end', 'v_start', 'v_end', 'a_start', 'a_end')
     drainage_batches = []
 
@@ -195,7 +196,7 @@ def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=N
                 if new_file:
                     writer.writeheader()
                 writer.writerow(row)
-        print('[GDrainage eval] ' + ' | '.join(
+        print(('[' + ('Drainage' if mode_drainage == 'drainage' else 'GDrainage') + ' eval] ') + ' | '.join(
             f'{key}: p_d={row["mean_pd_" + key]:.4f}, error={row["mean_normalized_error_" + key]:.4f}'
             for key in drainage_keys), flush=True)
 

@@ -221,6 +221,53 @@ def _drainage_inputs(logits, drainage_logits, valid_mask):
     return temporal, drainage_logits.to(device=logits.device, dtype=dtype), valid_mask
 
 
+def drainage_mode(configs):
+    """Select an explicit experiment mode; old checkpoints need no new fields."""
+    plain = getattr(configs, 'w_drainage', 0.0) > 0.0
+    gaussian = getattr(configs, 'w_gdrainage', 0.0) > 0.0
+    if plain and gaussian:
+        raise ValueError("Drainage and legacy Gaussian-weighted Drainage are mutually exclusive")
+    return 'drainage' if plain else 'gdrainage' if gaussian else None
+
+
+def drainage_loss(logits, drainage_logits, targets, valid_mask, alpha=1.0, beta=1.0):
+    """Original Drainage loss for one temporal boundary, without distance weights.
+
+    With softmax over only the valid T temporal logits and the additional
+    drainage logit, the paper's Eq. (4) is
+        log(1 + alpha * (p_d + p_J) / p_t + beta * p_J / p_d),
+    where J consists of all valid temporal indices except the target.
+    The drainage logit is separate from temporal logits, so Gaussian-CDL
+    and closed-drainage moment decoding cannot accidentally include it.
+
+    Return one loss per sample. Use log-sum-exp (Eq. (5)) for stability.
+    """
+    alpha, beta = float(alpha), float(beta)
+    if not all(math.isfinite(x) and x > 0.0 for x in (alpha, beta)):
+        raise ValueError("alpha and beta must be finite and positive")
+    temporal, drainage, valid_mask = _drainage_inputs(logits, drainage_logits, valid_mask)
+    if targets.shape != (logits.size(0),):
+        raise ValueError("targets must have shape [batch_size]")
+    targets = targets.to(device=logits.device, dtype=torch.long)
+    if logits.size(1) == 0 or torch.any((targets < 0) | (targets >= logits.size(1))):
+        raise ValueError("Every target must be within the temporal sequence")
+    if not torch.all(valid_mask.gather(1, targets[:, None])):
+        raise ValueError("Every target must be a valid temporal position")
+
+    target = temporal.gather(1, targets[:, None])
+    positions = torch.arange(logits.size(1), device=logits.device)[None, :]
+    non_target = valid_mask & (positions != targets[:, None])
+    wrong = temporal.masked_fill(~non_target, -torch.inf)
+    d = drainage[:, None]
+    terms = torch.cat((
+        torch.zeros_like(d),
+        d - target + math.log(alpha),
+        wrong - target + math.log(alpha),
+        wrong - d + math.log(beta),
+    ), dim=1)
+    return torch.logsumexp(terms, dim=1)
+
+
 def gdrainage_loss(logits, drainage_logits, targets, valid_mask,
                    bandwidth=0.1, alpha=1.0, beta=1.0):
     """Per-sample Gaussian distance-aware Drainage loss (one boundary).

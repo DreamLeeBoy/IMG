@@ -89,7 +89,54 @@ Change the config `model_name` in `main.py` to the model_name of `your checkpoin
 
 
 
-## Gaussian distance-aware Drainage (GDrainage)
+## Temporal Drainage (original loss, without distance weights)
+
+The original [Drainage](https://arxiv.org/abs/2512.03182) objective is
+available independently of Gaussian-CDL. Start and end each have one
+additional learned uncertainty logit in every AV, visual, and audio branch.
+The training probability distribution contains all valid temporal nodes
+and this extra node. The non-target mass is the **unweighted** sum over
+valid temporal positions excluding the true boundary, with no bandwidth
+or temporal distance in Drainage:
+
+```
+L = log(1 + alpha * (p_d + p_J) / p_t + beta * p_J / p_d)
+```
+
+The extra logits are separate from the real temporal logits. Gaussian-CDL
+uses only the original temporal logits, excludes the extra nodes from
+both its complementary targets and its negative-logit softmax, and
+continues to exclude padding. Decoding likewise uses only real times.
+
+```bash
+# Original Drainage alone
+python -u main.py --task charades --visual_features i3d --mode train --gpu_idx 0 --seed 515 \
+    --w_drainage 1.0 --w_cdl 0 --suffix drainage_only
+
+# Original Drainage + Gaussian-CDL
+python -u main.py --task charades --visual_features i3d --mode train --gpu_idx 0 --seed 515 \
+    --w_drainage 1.0 --drainage_alpha 1.0 --drainage_beta 1.0 \
+    --cdl_type gaussian --gaussian_sigma 0.3 --w_cdl 2.0 --suffix drainage_gaussian_cdl
+```
+
+`--w_drainage 0` (default) disables the new loss. Values in (0,1)
+interpolate CE and Drainage; 1 replaces the boundary CE. Both
+`--drainage_alpha` and `--drainage_beta` default to 1.0. The original
+CE still drives `labela`/`boola`; saliency, KD, IA, and fusion are unchanged.
+Evaluation writes `<task>-<visual_features>-drainage-eval.csv` with
+six drainage probabilities, six normalized boundary error means, and
+their Pearson correlations. Without an explicit suffix, checkpoints/logs
+are isolated under a `_drainage` experiment directory.
+
+```bash
+python -m unittest tests.test_drainage
+```
+
+The previously implemented Gaussian-weighted Drainage remains available
+only as a separate legacy experiment via `--w_gdrainage`, to reproduce
+earlier results. Do not enable both Drainage variants in one run.
+
+## Legacy Gaussian distance-aware Drainage (GDrainage)
 
 Experimental extension of [Drainage](https://arxiv.org/abs/2512.03182).
 Each AV, visual and audio boundary head (start/end) has its own learnable
