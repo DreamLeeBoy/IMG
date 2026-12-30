@@ -109,10 +109,14 @@ def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=N
             if cf_info is not None:
                 cf_p0 = cf_info['p0'].cpu().tolist()
                 cf_p = cf_info['selected_p'].cpu().tolist()
-                cf_index = cf_info['index'].cpu().tolist()
-                cf_gain = cf_info['predicted_gain'].cpu().tolist()
-                cf_count += len(cf_index)
-                cf_changed += sum(index != 0 for index in cf_index)
+                # Learned p is continuous and has no discrete candidate index
+                # or candidate-evaluator gain. Record these as None, not fictitious values.
+                cf_index = ([None] * len(cf_p) if cf_info['index'] is None
+                            else cf_info['index'].cpu().tolist())
+                cf_gain = ([None] * len(cf_p) if cf_info['predicted_gain'] is None
+                           else cf_info['predicted_gain'].cpu().tolist())
+                cf_count += len(cf_p)
+                cf_changed += int(cf_info['changed'].sum().item())
 
             count+=start_logits_av.shape[0]
 
@@ -162,7 +166,7 @@ def eval_test(model, data_loader, device, mode='test', epoch=None, global_step=N
                     rec[-1].update(cf_p0=cf_p0[row], cf_p_local=p_l,
                                    cf_p_event=p_e, cf_p_global=p_g,
                                    cf_index=cf_index[row], cf_predicted_gain=cf_gain[row],
-                                   cf_delta=cf_info['delta'])
+                                   cf_delta=cf_info['delta'], cf_method=cf_info['method'])
 
     if configs != None and configs.save_predictions != None:
         with open(configs.save_predictions, 'wb') as f:
@@ -231,5 +235,6 @@ def grader(start_logits_av, end_logits_av, \
         rho[i] = torch.sigmoid(torch.log((s_av[i] + eps) / (s_v[i] + eps)))
     
     return rho, s_av, s_v
+
 
 

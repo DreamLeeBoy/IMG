@@ -2,7 +2,8 @@
 
 The factual tuple is index 0. The remaining 26 tuples jointly intervene on
 local, event and global audio weights. Search is detached and uses one shared
-set of modality endpoints; only the selected training path retains a graph.
+set of modality endpoints. The oracle winner supervises learnable correction
+heads; the legacy exact-search path is also available.
 """
 from contextlib import contextmanager
 from itertools import product
@@ -114,6 +115,51 @@ class CounterfactualEvaluator(nn.Module):
         return score - score[:, :1]
 
 
+class CounterfactualCorrector(nn.Module):
+    """Three independent, sample-conditioned residual predictors.
+
+    The epoch radius bounds each continuous prediction to the same interval
+    used by its three discrete counterfactual candidates. Zero residual means
+    exactly the factual p0. Detached inputs keep pseudo-label supervision
+    confined to these heads; the mixed feature path remains differentiable.
+    """
+    def __init__(self, dim):
+        super().__init__()
+        self.heads = nn.ModuleList([
+            nn.Sequential(nn.Linear(2 * dim + 1, dim), nn.LayerNorm(dim),
+                          nn.GELU(), nn.Linear(dim, 1))
+            for _ in range(3)
+        ])
+        for head in self.heads:
+            nn.init.zeros_(head[-1].weight)
+            nn.init.zeros_(head[-1].bias)
+
+    def forward(self, components, p0, mask, delta):
+        p = p0.detach().reshape(-1, 1)
+        raw = []
+        for head, (video, audio) in zip(self.heads, components):
+            valid = mask.unsqueeze(-1).to(video.dtype)
+            length = valid.sum(1).clamp_min(1)
+            v = (video.detach() * valid).sum(1) / length
+            a = (audio.detach() * valid).sum(1) / length
+            raw.append(head(torch.cat((v, a, p.to(v.dtype)), dim=-1)))
+        signed = torch.tanh(torch.cat(raw, dim=-1))
+        return p + delta * (signed.clamp(min=0) * (1 - p)
+                            + signed.clamp(max=0) * p)
+
+
+def parameter_supervision(predicted, oracle, delta):
+    """Fit the oracle tuple, normalized by radius so warm-up is not too weak."""
+    scale = max(float(delta), 1e-6)
+    error = (predicted.float() - oracle.detach().float()) / scale
+    return F.smooth_l1_loss(error, torch.zeros_like(error))
+
+
+def correction_mask(weights, p0):
+    """Actual numerical intervention, not the oracle acceptance indicator."""
+    return (weights.detach() - p0.detach().reshape(-1, 1)).abs().amax(dim=1) > 1e-6
+
+
 def search_candidates(components, candidates, mask, decode, chunk_size):
     """Search all candidates without retaining 27 backpropagation graphs.
 
@@ -149,11 +195,14 @@ class CounterfactualMixin:
     """Shared implementation for IMGNet and IMGNet4VLM."""
     def _init_counterfactual(self, configs):
         self.cf_evaluator = None
+        self.cf_corrector = None
         if getattr(configs, "enable_cf", False):
             # Models are constructed on CPU before .to(device). Preserve the
             # baseline RNG stream so enabled-but-inactive warm-up is identical.
             with torch.random.fork_rng(devices=[]):
                 self.cf_evaluator = CounterfactualEvaluator(configs.dim)
+                if getattr(configs, "cf_mode", "learned") == "learned":
+                    self.cf_corrector = CounterfactualCorrector(configs.dim)
 
     def set_cf_delta(self, delta):
         if not 0.0 <= delta <= 1.0:
@@ -189,6 +238,24 @@ class CounterfactualMixin:
             module.fusion.normalized_modalities(*module.modalities(vt, at, mask))
             for module in modules
         )
+        learned = self.cf_corrector is not None
+        inference = getattr(self.configs, "cf_inference", "auto")
+        if inference == "auto":
+            inference = "learned" if learned else "search"
+
+        # Default inference uses the trained correction heads directly. No
+        # targets, oracle selection, candidate search or extra prediction head.
+        if cf_labels is None and inference == "learned":
+            if not learned:
+                raise ValueError("learned CF inference requires a learned-mode checkpoint")
+            selected = self.cf_corrector(components, p0, mask, delta)
+            _, start, end, score = self._decode_av(*mix_modalities(components, selected), mask)
+            return (start, end, score), {
+                "p0": p0.detach().reshape(-1), "selected_p": selected.detach(),
+                "index": None, "predicted_gain": None, "delta": delta,
+                "changed": correction_mask(selected, p0), "method": "learned",
+            }
+
         candidates = candidate_weights(p0, delta)
         with deterministic_modules(self.down_sample, self.predictor_av):
             starts, ends, scores, summaries = search_candidates(
@@ -196,52 +263,80 @@ class CounterfactualMixin:
                 getattr(self.configs, "cf_chunk_size", 3))
 
         predicted = self.cf_evaluator(summaries, candidates)
-        targets = None
-        if cf_labels is not None:
-            with torch.no_grad():
-                risks = candidate_risks(starts, ends, cf_labels)
-                targets = risks[:, :1] - risks
-            gains = targets
-        else:
-            gains = predicted.detach()
-
-        index = select_candidate(
-            gains, candidates.detach(), getattr(self.configs, "cf_margin", 0.0),
-            getattr(self.configs, "cf_l1", 0.0))
-        selected = gather_candidate(candidates, index)
-        info = {
-            "p0": p0.detach().reshape(-1),
-            "selected_p": selected.detach(),
-            "index": index.detach(),
-            "predicted_gain": gather_candidate(predicted.detach(), index),
-            "delta": delta,
-        }
         if cf_labels is None:
-            # Reuse the exact winning predictions; no ground truth or oracle.
+            # Optional legacy exact-search inference; no ground truth.
+            index = select_candidate(
+                predicted.detach(), candidates.detach(), getattr(self.configs, "cf_margin", 0.0),
+                getattr(self.configs, "cf_l1", 0.0))
+            selected = gather_candidate(candidates, index)
+            info = {
+                "p0": p0.detach().reshape(-1), "selected_p": selected.detach(),
+                "index": index.detach(), "predicted_gain": gather_candidate(predicted.detach(), index),
+                "delta": delta, "changed": correction_mask(selected, p0), "method": "search",
+            }
             return tuple(gather_candidate(x, index) for x in (starts, ends, scores)), info
 
-        # Keep the original factual objective with training-mode dropout.
+        # The oracle target is recomputed from all 27 candidates each training
+        # batch. Neither its CE nor its discrete index carries gradients.
+        with torch.no_grad():
+            risks = candidate_risks(starts, ends, cf_labels)
+            targets = risks[:, :1] - risks
+            index = select_candidate(
+                targets, candidates.detach(), getattr(self.configs, "cf_margin", 0.0),
+                getattr(self.configs, "cf_l1", 0.0))
+        oracle = gather_candidate(candidates, index)
+        accepted = index.ne(0)
+        # Original factual objectives retain their original training-mode dropout.
         _, fs, fe, fa = self._decode_av(
             *mix_modalities(components, candidates[:, 0]), mask)
-        # Exactly one selected tuple is decoded with gradients and the same
-        # deterministic downstream setting as the search. No gradient through
-        # the hard argmax; gradients do flow through the selected p and endpoints.
-        changed = index.ne(0)
-        if changed.any():
+
+        if learned:
+            # The acquired oracle is a teacher, NOT the training prediction
+            # of the learnable three-head corrector. Recompute with gradients
+            # from the actual learned p so localization also trains the heads.
+            selected = self.cf_corrector(components, p0, mask, delta)
+            param_loss = parameter_supervision(selected, oracle, delta)
+            param_mae = (selected.detach() - oracle.detach()).abs().mean()
             with deterministic_modules(self.down_sample, self.predictor_av):
                 _, rs, re, ra = self._decode_av(*mix_modalities(components, selected), mask)
             refine = candidate_risks(rs.unsqueeze(1), re.unsqueeze(1), cf_labels).squeeze(1)
-            refine_loss = (refine * changed).sum() / changed.sum().clamp_min(1)
-            result = tuple(torch.where(changed[:, None], r, f)
-                           for r, f in zip((rs, re, ra), (fs, fe, fa)))
+            # Match the historical refined-CE weighting: only samples whose
+            # oracle found a useful intervention contribute the extra CE.
+            refine_loss = (refine * accepted).sum() / accepted.sum().clamp_min(1)
+            result = (rs, re, ra)
+            applied_index = None
+            gain = None  # continuous student p is not one of the 27 candidates
         else:
-            refine_loss = fs.new_zeros(())
-            result = (fs, fe, fa)
+            # Legacy ablation: hard selected oracle tuple is used with
+            # gradients through candidate p0 and endpoints, no corrector.
+            selected = oracle
+            param_loss = fs.new_zeros(())
+            param_mae = fs.new_zeros(())
+            if accepted.any():
+                with deterministic_modules(self.down_sample, self.predictor_av):
+                    _, rs, re, ra = self._decode_av(*mix_modalities(components, selected), mask)
+                refine = candidate_risks(rs.unsqueeze(1), re.unsqueeze(1), cf_labels).squeeze(1)
+                refine_loss = (refine * accepted).sum() / accepted.sum().clamp_min(1)
+                result = tuple(torch.where(accepted[:, None], r, f)
+                               for r, f in zip((rs, re, ra), (fs, fe, fa)))
+            else:
+                refine_loss = fs.new_zeros(())
+                result = (fs, fe, fa)
+            applied_index = index.detach()
+            gain = gather_candidate(predicted.detach(), index)
 
-        info.update(
-            factual_av=(fs, fe, fa),
-            evaluator_loss=F.smooth_l1_loss(predicted[:, 1:].float(), targets[:, 1:]),
-            refine_loss=refine_loss,
-            oracle_gain=gather_candidate(targets, index),
-        )
+        info = {
+            "p0": p0.detach().reshape(-1), "selected_p": selected.detach(),
+            "index": applied_index, "predicted_gain": gain, "delta": delta,
+            "changed": correction_mask(selected, p0),
+            "method": "learned" if learned else "search",
+            "factual_av": (fs, fe, fa),
+            "evaluator_loss": F.smooth_l1_loss(predicted[:, 1:].float(), targets[:, 1:]),
+            "refine_loss": refine_loss,
+            "parameter_loss": param_loss,
+            "parameter_mae": param_mae,
+            "oracle_index": index.detach(),
+            "oracle_p": oracle.detach(),
+            "oracle_gain": gather_candidate(targets, index),
+        }
         return result, info

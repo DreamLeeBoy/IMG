@@ -93,9 +93,14 @@ Change the config `model_name` in `main.py` to the model_name of `your checkpoin
 ## Multi-granularity counterfactual fusion (Gaussian-v3)
 
 The optional `--enable_cf` path preserves the original PPModule warm-up,
-constructs 26 joint interventions plus the factual audio-weight triple, and
-learns an evaluator for label-free inference. The search radius is scheduled by
-epoch; without this flag training remains the original IMG path.
+constructs 26 joint interventions plus the factual audio-weight triple.
+By default (`--cf_mode learned`), the best training intervention supervises
+three independent learnable residual correction heads; inference directly
+predicts the three audio weights without candidate search. The epoch-scheduled
+radius bounds the corrections. Use `--cf_mode search` for the historical
+evaluator-only ablation or `--cf_inference search` on a learned checkpoint to
+evaluate the exact candidate selector. Without `--enable_cf` the original IMG
+path remains unchanged.
 
 Implementation details, equations, tensor shapes, commands, test coverage and
 limitations: [多粒度反事实融合实现文档](docs/counterfactual_implementation.md).
@@ -103,3 +108,4 @@ limitations: [多粒度反事实融合实现文档](docs/counterfactual_implemen
 ```bash
 python -m unittest discover -s tests -p 'test_counterfactual.py' -v
 ```
+

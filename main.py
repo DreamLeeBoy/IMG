@@ -36,6 +36,13 @@ parser.add_argument('--test_path', type=str, default=None, help='the path of the
 parser.add_argument("--save_predictions",type=str,default=None,help='the path to save predictions')
 # Counterfactual search is opt-in: baseline configurations/checkpoints remain valid.
 parser.add_argument('--enable_cf', action='store_true', help='enable joint multi-granularity counterfactual search')
+parser.add_argument('--cf_mode', choices=('learned', 'search'), default='learned',
+                    help='learned: train three residual correction heads; search: legacy oracle/evaluator-only ablation')
+parser.add_argument('--cf_inference', choices=('auto', 'learned', 'search'), default='auto',
+                    help='auto uses learned heads when available; search retains exact 27-candidate inference')
+parser.add_argument('--cf_param_lamb', type=float, default=1.0,
+                    help='weight of radius-normalized oracle p-target supervision')
+
 parser.add_argument('--cf_checkpoint_selection', choices=('test', 'val', 'auto', 'latest'), default='test',
                     help='CF checkpoint selection: test-best (historical default), val-best, auto (val if available else latest), or latest')
 parser.add_argument('--cf_no_test_monitor', action='store_true',
@@ -48,7 +55,7 @@ parser.add_argument('--cf_chunk_size', type=int, default=3, help='candidates dec
 parser.add_argument('--cf_margin', type=float, default=0.0, help='minimum positive net gain required to intervene')
 parser.add_argument('--cf_l1', type=float, default=0.0, help='optional L1 intervention penalty')
 parser.add_argument('--cf_eval_lamb', type=float, default=1.0, help='weight of gain evaluator regression')
-parser.add_argument('--cf_refine_lamb', type=float, default=1.0, help='weight of selected counterfactual CE')
+parser.add_argument('--cf_refine_lamb', type=float, default=1.0, help='weight of extra CF localization CE (learned p in learned mode, oracle p in search mode)')
 
 
 # data parameters
@@ -104,12 +111,16 @@ def validate_cf_config(config):
             parser.error(str(exc))
         if config.cf_chunk_size < 1:
             parser.error('--cf_chunk_size must be positive')
-        for name in ('cf_margin', 'cf_l1', 'cf_eval_lamb', 'cf_refine_lamb'):
+        for name in ('cf_margin', 'cf_l1', 'cf_eval_lamb', 'cf_refine_lamb', 'cf_param_lamb'):
             value = getattr(config, name)
             if not math.isfinite(value) or value < 0:
                 parser.error('--' + name + ' must be finite and non-negative')
         if config.cf_eval_lamb == 0 and config.mode.lower() == 'train':
             parser.error('--cf_eval_lamb must be positive to train the inference evaluator')
+        if config.cf_mode == 'search' and config.cf_inference == 'learned':
+            parser.error('--cf_inference learned requires --cf_mode learned')
+        if config.mode.lower() == 'train' and config.cf_mode == 'learned' and config.cf_param_lamb == 0 and config.cf_refine_lamb == 0:
+            parser.error('learned correction heads require a positive --cf_param_lamb or --cf_refine_lamb')
         if config.mode.lower() == 'train' and config.epochs <= config.cf_start_epoch:
             parser.error('counterfactual training requires epochs > cf_start_epoch')
 
@@ -242,6 +253,10 @@ if configs.mode.lower() == 'train':
     else:
         model = IMGNet4VLM(configs=configs, word_vectors=dataset['word_vector']).to(device)
     optimizer, scheduler = build_optimizer_and_scheduler(model, configs=configs) # warm_up and weight_reduce are related to num_train_steps
+    if configs.enable_cf:
+        count = sum(p.numel() for p in model.cf_corrector.parameters() if p.requires_grad) if model.cf_corrector is not None else 0
+        print('CF mode: %s | inference: %s | trainable correction-head parameters: %d' % (
+            configs.cf_mode, configs.cf_inference, count), flush=True)
     # start training
     best_r1i7 = -1.0
     # Restore historical test-best selection by default. Other policies are
@@ -261,7 +276,9 @@ if configs.mode.lower() == 'train':
     loss_file = open(loss_path, 'w', encoding='utf-8', newline='')
     loss_columns = ['epoch', 'step', 'total_loss', 'av_loss', 'v_loss', 'a_loss', 'ia_loss',
                     'kl_loss', 'cdl_loss', 'saliency_loss', 'cf_evaluator_loss',
-                    'cf_refine_loss', 'cf_oracle_gain', 'cf_change_rate', 'p_warm', 'cf_delta', 'cf_active']
+                    'cf_refine_loss', 'cf_oracle_gain', 'cf_change_rate',
+                    'cf_parameter_loss', 'cf_parameter_mae', 'cf_applied_change_rate',
+                    'cf_corrector_grad_norm', 'p_warm', 'cf_delta', 'cf_active']
     loss_writer = csv.DictWriter(loss_file, fieldnames=loss_columns)
     loss_writer.writeheader()
     loss_file.flush()
@@ -294,6 +311,7 @@ if configs.mode.lower() == 'train':
             p_warm = 1.0
         model.set_cf_delta(cf_delta)
         sum_cf_eval = sum_cf_refine = sum_cf_gain = sum_cf_changed = 0.0
+        sum_cf_param = sum_cf_mae = sum_cf_applied = sum_cf_grad_norm = 0.0
         if configs.enable_cf:
             tb_writer.add_scalar('cf/delta', cf_delta, epoch)
         for data in tqdm(train_loader, total=num_train_batches, desc='Epoch %3d / %3d' % (epoch + 1, configs.epochs)):
@@ -391,14 +409,26 @@ if configs.mode.lower() == 'train':
             total_loss += configs.ia_lamb * ga_loss             # Importantn-Aware Module loss 
             if cf_info is not None:
                 total_loss += (configs.cf_eval_lamb * cf_info['evaluator_loss']
-                               + configs.cf_refine_lamb * cf_info['refine_loss'])
+                               + configs.cf_refine_lamb * cf_info['refine_loss']
+                               + configs.cf_param_lamb * cf_info['parameter_loss'])
                 sum_cf_eval += cf_info['evaluator_loss'].detach().item()
                 sum_cf_refine += cf_info['refine_loss'].detach().item()
+                sum_cf_param += cf_info['parameter_loss'].detach().item()
+                sum_cf_mae += cf_info['parameter_mae'].item()
                 sum_cf_gain += cf_info['oracle_gain'].mean().item()
-                sum_cf_changed += cf_info['index'].ne(0).float().mean().item()
+                # Keep the historical oracle acceptance rate, and separately
+                # record the fraction actually changed by the learned heads.
+                sum_cf_changed += cf_info['oracle_index'].ne(0).float().mean().item()
+                sum_cf_applied += cf_info['changed'].float().mean().item()
             sum_total_loss += total_loss.detach().item()
             optimizer.zero_grad()
             total_loss.backward()
+            if cf_active and model.cf_corrector is not None:
+                # Pre-clipping gradient norm from the actual optimizer objective.
+                grads = [p.grad.detach().float().norm() for p in model.cf_corrector.parameters()
+                         if p.grad is not None]
+                if grads:
+                    sum_cf_grad_norm += torch.stack(grads).norm().item()
             sum_ga_loss=sum_ga_loss+ga_loss.item()
             
             nn.utils.clip_grad_norm_(model.parameters(), configs.clip_norm)
@@ -416,14 +446,17 @@ if configs.mode.lower() == 'train':
                     kl_loss=sum_kl_loss/n, cdl_loss=sum_cdl_loss/n, saliency_loss=sum_saliency_loss/n,
                     cf_evaluator_loss=sum_cf_eval/n, cf_refine_loss=sum_cf_refine/n,
                     cf_oracle_gain=sum_cf_gain/n, cf_change_rate=sum_cf_changed/n,
+                    cf_parameter_loss=sum_cf_param/n, cf_parameter_mae=sum_cf_mae/n,
+                    cf_applied_change_rate=sum_cf_applied/n, cf_corrector_grad_norm=sum_cf_grad_norm/n,
                     p_warm=p_warm, cf_delta=cf_delta, cf_active=int(cf_active))
                 loss_writer.writerow(losses)
                 loss_file.flush()
                 fields = ('total_loss', 'av_loss', 'v_loss', 'a_loss', 'ia_loss',
                           'kl_loss', 'cdl_loss', 'saliency_loss')
                 if configs.enable_cf:
-                    fields += ('cf_evaluator_loss', 'cf_refine_loss', 'cf_oracle_gain',
-                               'cf_change_rate', 'p_warm', 'cf_delta')
+                    fields += ('cf_evaluator_loss', 'cf_refine_loss', 'cf_parameter_loss',
+                               'cf_parameter_mae', 'cf_corrector_grad_norm', 'cf_oracle_gain',
+                               'cf_change_rate', 'cf_applied_change_rate', 'p_warm', 'cf_delta')
                 print('\n[Train] Epoch %3d/%3d | Step %d | ' % (epoch + 1, configs.epochs, global_step)
                       + ' | '.join('%s: %.6f' % (key, losses[key]) for key in fields), flush=True)
                 # Keep old TensorBoard tags for existing plots and add total/saliency.
@@ -436,7 +469,11 @@ if configs.mode.lower() == 'train':
                     for tag, key in (('cf/evaluator_loss', 'cf_evaluator_loss'),
                                      ('cf/refine_loss', 'cf_refine_loss'),
                                      ('cf/oracle_gain', 'cf_oracle_gain'),
-                                     ('cf/change_rate', 'cf_change_rate')):
+                                     ('cf/change_rate', 'cf_change_rate'),
+                                     ('cf/parameter_loss', 'cf_parameter_loss'),
+                                     ('cf/parameter_mae', 'cf_parameter_mae'),
+                                     ('cf/applied_change_rate', 'cf_applied_change_rate'),
+                                     ('cf/corrector_grad_norm', 'cf_corrector_grad_norm')):
                         tb_writer.add_scalar(tag, losses[key], epoch)
                 tb_writer.flush()
 
@@ -487,6 +524,9 @@ elif configs.mode.lower() == 'test':
     if not os.path.exists(model_dir):
         raise ValueError('No pre-trained weights exist')
     pre_configs = load_json(os.path.join(model_dir, "configs.json"))
+    # Older CF checkpoints have only cf_evaluator keys, not learned heads.
+    # Preserve strict state-dict loading instead of adding untrained heads.
+    pre_configs.setdefault('cf_mode', 'search')
     parser.set_defaults(**pre_configs)
     configs = parser.parse_args()
     validate_cf_config(configs)
@@ -501,6 +541,7 @@ elif configs.mode.lower() == 'test':
     print("\x1b[1;31m" + "Rank@1, IoU=0.5:\t{:.2f}".format(r1i5) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "Rank@1, IoU=0.7:\t{:.2f}".format(r1i7) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "{}:\t{:.2f}".format("mean IoU".ljust(15), mi) + "\x1b[0m", flush=True)
+
 
 
 
