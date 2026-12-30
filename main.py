@@ -36,7 +36,10 @@ parser.add_argument('--test_path', type=str, default=None, help='the path of the
 parser.add_argument("--save_predictions",type=str,default=None,help='the path to save predictions')
 # Counterfactual search is opt-in: baseline configurations/checkpoints remain valid.
 parser.add_argument('--enable_cf', action='store_true', help='enable joint multi-granularity counterfactual search')
-parser.add_argument('--cf_no_test_monitor', action='store_true', help='when CF has no validation split, disable per-epoch test monitoring (latest CF checkpoint is still saved)')
+parser.add_argument('--cf_checkpoint_selection', choices=('test', 'val', 'auto', 'latest'), default='test',
+                    help='CF checkpoint selection: test-best (historical default), val-best, auto (val if available else latest), or latest')
+parser.add_argument('--cf_no_test_monitor', action='store_true',
+                    help='never monitor test during CF training; overrides test-best with auto (val if available else latest)')
 parser.add_argument('--cf_start_epoch', type=int, default=10, help='zero-based epoch of first intervention (>= 10)')
 parser.add_argument('--cf_beta', type=float, default=0.9, help='epoch-wise exponential search-radius schedule')
 parser.add_argument('--cf_delta_max', type=float, default=0.5, help='upper bound of relative perturbation radius')
@@ -241,15 +244,19 @@ if configs.mode.lower() == 'train':
     optimizer, scheduler = build_optimizer_and_scheduler(model, configs=configs) # warm_up and weight_reduce are related to num_train_steps
     # start training
     best_r1i7 = -1.0
-    # Monitoring and checkpoint selection are separate. Charades has no val
-    # split, so restore per-epoch test metrics without selecting by test score.
+    # Restore historical test-best selection by default. Other policies are
+    # explicit so that strict validation/latest-only experiments remain possible.
     monitor = choose_training_monitor(configs.enable_cf, val_loader, test_loader,
-                                      configs.cf_no_test_monitor)
-    if configs.enable_cf and not monitor.select_by_metric:
-        if monitor.loader is None:
-            print('CF: no validation split; test monitoring disabled, save latest active epoch.', flush=True)
+                                      configs.cf_no_test_monitor, configs.cf_checkpoint_selection)
+    if configs.enable_cf:
+        if monitor.select_by_metric:
+            print('CF checkpoint selection: best %s R1@0.7 after CF activation.' % monitor.split, flush=True)
+            if monitor.split == 'test':
+                print('CF: test-selected checkpoints follow the historical protocol; test scores are not an independent held-out estimate.', flush=True)
+        elif monitor.loader is None:
+            print('CF checkpoint selection: latest active epoch; monitoring disabled.', flush=True)
         else:
-            print('CF: no validation split; monitor test each epoch, save latest active epoch (not best test score).', flush=True)
+            print('CF checkpoint selection: latest active epoch; monitor %s only.' % monitor.split, flush=True)
     loss_path = os.path.join(model_dir, 'train_losses.csv')
     loss_file = open(loss_path, 'w', encoding='utf-8', newline='')
     loss_columns = ['epoch', 'step', 'total_loss', 'av_loss', 'v_loss', 'a_loss', 'ia_loss',
@@ -462,9 +469,11 @@ if configs.mode.lower() == 'train':
                 tb_writer.flush()
                 if monitor.save_best(configs.enable_cf, cf_active, r1i7, best_r1i7):
                     best_r1i7 = r1i7
-                    torch.save(model.state_dict(), os.path.join(model_dir, '{}_{}.t7'.format(
-                        configs.model_name, global_step)))
+                    checkpoint_path = os.path.join(model_dir, '{}_{}.t7'.format(configs.model_name, global_step))
+                    torch.save(model.state_dict(), checkpoint_path)
                     filter_checkpoints(model_dir, suffix='t7', max_to_keep=3)
+                    print('[Best checkpoint] %s R1@0.7: %.2f | Epoch: %d | %s' % (
+                        monitor.split, best_r1i7, epoch + 1, checkpoint_path), flush=True)
                 model.train()
 
     score_writer.close()
@@ -492,5 +501,6 @@ elif configs.mode.lower() == 'test':
     print("\x1b[1;31m" + "Rank@1, IoU=0.5:\t{:.2f}".format(r1i5) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "Rank@1, IoU=0.7:\t{:.2f}".format(r1i7) + "\x1b[0m", flush=True)
     print("\x1b[1;31m" + "{}:\t{:.2f}".format("mean IoU".ljust(15), mi) + "\x1b[0m", flush=True)
+
 
 

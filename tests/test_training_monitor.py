@@ -7,7 +7,7 @@ from util.training_monitor import choose_training_monitor, evaluation_due
 class TrainingMonitorTests(unittest.TestCase):
     def test_charades_no_validation_restores_testing_without_selection(self):
         test = object()
-        monitor = choose_training_monitor(True, None, test)
+        monitor = choose_training_monitor(True, None, test, checkpoint_selection="auto")
         self.assertIs(monitor.loader, test)
         self.assertEqual(monitor.split, 'test-monitor')
         self.assertFalse(monitor.save_best(True, True, 90, 10))
@@ -23,13 +23,45 @@ class TrainingMonitorTests(unittest.TestCase):
 
     def test_validation_used_for_best(self):
         val, test = object(), object()
-        monitor = choose_training_monitor(True, val, test)
+        monitor = choose_training_monitor(True, val, test, checkpoint_selection="val")
         self.assertIs(monitor.loader, val)
         self.assertEqual(monitor.split, 'val')
         self.assertFalse(monitor.save_latest(True, True))
         self.assertFalse(monitor.save_best(True, False, 90, 10))
         self.assertFalse(monitor.save_best(True, True, 10, 90))
         self.assertTrue(monitor.save_best(True, True, 90, 10))
+
+    def test_cf_default_restores_test_best_even_with_validation(self):
+        val, test = object(), object()
+        for split in (val, None):
+            monitor = choose_training_monitor(True, split, test)
+            self.assertIs(monitor.loader, test)
+            self.assertEqual(monitor.split, 'test')
+            self.assertFalse(monitor.save_latest(True, True))
+            self.assertFalse(monitor.save_best(True, False, 99, 10))
+            self.assertTrue(monitor.save_best(True, True, 90, 80))
+            self.assertFalse(monitor.save_best(True, True, 70, 80))
+            self.assertTrue(monitor.save_best(True, True, 80, 80))  # original >=
+
+    def test_auto_prefers_validation_and_latest_can_monitor_it(self):
+        val, test = object(), object()
+        auto = choose_training_monitor(True, val, test, checkpoint_selection='auto')
+        self.assertIs(auto.loader, val)
+        self.assertTrue(auto.select_by_metric)
+        latest = choose_training_monitor(True, val, test, checkpoint_selection='latest')
+        self.assertIs(latest.loader, val)
+        self.assertEqual(latest.split, 'val-monitor')
+        self.assertFalse(latest.save_best(True, True, 100, 10))
+        self.assertTrue(latest.save_latest(True, True))
+
+    def test_val_requires_validation_and_no_test_overrides_default(self):
+        with self.assertRaises(ValueError):
+            choose_training_monitor(True, None, object(), checkpoint_selection='val')
+        val = object()
+        monitor = choose_training_monitor(True, val, object(), no_test_monitor=True)
+        self.assertIs(monitor.loader, val)
+        self.assertEqual(monitor.split, 'val')
+        self.assertTrue(monitor.select_by_metric)
 
     def test_baseline_schedule_and_selection_unchanged(self):
         val, test = object(), object()
@@ -48,3 +80,4 @@ class TrainingMonitorTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+

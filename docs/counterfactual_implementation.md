@@ -184,7 +184,7 @@ L_total = L_IMG + cf_eval_lamb * L_evaluator + cf_refine_lamb * L_refine
 
 - 两种模型 `IMGNet` 和 `IMGNet4VLM` 都混入 `CounterfactualMixin`。原始 forward 十元素元组不变；`return_cf=True` 时外层返回 `(outputs, cf_info)`，warm-up 或关闭 CF 时 cf_info=None。
 - 启用 CF 时训练 forward 的 AV 输出是被选分支的输出，cf_info 同时包含 factual_av、evaluator_loss、refine_loss、oracle_gain、selected_p、index、p0、predicted_gain、delta。测试 forward 不接收 cf_labels，不计算 oracle_gain/evaluator_loss/refine_loss。
-- CF 开启后每个完整 epoch 结束评估一次：有验证集时评估验证集并选 R@1 IoU=0.7 最优 checkpoint（只保存 CF 已启用的阶段）；无验证集（例如原 Charades）时默认评估测试集供训练监控，输出明确标为 test-monitor，但不使用该指标选择 checkpoint，只在 active epoch 结束保存最新 checkpoint。若需严格不在训练期间查看测试集，设置 `--cf_no_test_monitor`，仍保存最新 active checkpoint，训练完成后独立执行 mode=test。关闭 CF 时保留原基线评估间隔及测试集选 ckpt 行为（不建议作为严谨论文评估协议）。
+- CF 开启后每个完整 epoch 结束评估一次，默认 `--cf_checkpoint_selection test`，恢复原始 IMG 的测试集 R@1 IoU=0.7 最优 checkpoint 选择（相同分数时保留更新的权重，原比较为 >=），但仅 CF 已启用的阶段参与最佳值竞争；warm-up 仍记录测试指标，不保存为最佳 CF checkpoint。可选择 `val`（必须有验证集，按验证集成绩选择）、`auto`（有验证集选 val-best，否则保存最新 active checkpoint）、`latest`（只保存最新 active checkpoint，评估仅监控）。`--cf_no_test_monitor` 禁止训练期间测试并将 test 策略覆盖为 auto。关闭 CF 时保留原基线评估间隔和 test-best 选择。注意默认 test-best 是复现原实验协议的选择，不是独立测试集上的无偏最终指标；正式泛化评估建议使用独立验证集或固定训练轮数。
 - checkpoint 持久化当前 active_delta 与评价器权重；独立测试加载保存的 configs.json 与 checkpoint。旧 checkpoint 默认仍能 strict 加载，但不能把无评价器的旧权重当成已训练的 CF checkpoint。
 - 测试模式依据实际文本特征选择 IMGNet 或 IMGNet4VLM，修正原测试模式总实例化 IMGNet 的问题。
 - 选择器在测试时完全不读取起止位置标签；`eval_test` 的 GT 时间戳仅用于计算最终指标。保存预测时记录 cf_p0、cf_p_local、cf_p_event、cf_p_global、cf_index、cf_predicted_gain、cf_delta；评价日志报告 CF correction rate。
@@ -195,7 +195,8 @@ L_total = L_IMG + cf_eval_lamb * L_evaluator + cf_refine_lamb * L_refine
 | 参数 | 默认 | 含义 |
 |---|---:|---|
 | `--enable_cf` | false | 新功能显式开启 |
-| `--cf_no_test_monitor` | false | 无验证集时关闭每轮测试监控，不改变 latest checkpoint 保存 |
+| `--cf_checkpoint_selection` | test | test-best（恢复原协议）、val-best、auto（有 val 则 val-best 否则 latest）、latest |
+| `--cf_no_test_monitor` | false | CF 训练禁止测试监控；test-best 覆盖为 auto |
 | `--cf_start_epoch` | 10 | 零基索引，必须 >=10，训练 epochs 必须大于此值 |
 | `--cf_beta` | 0.9 | 指数调度系数，0 <= beta <1 |
 | `--cf_delta_max` | 0.5 | 相对扰动上界，(0,1] |
@@ -272,4 +273,5 @@ python -m compileall -q main.py model warm_up.py util/runner_utils.py tests/test
 | `main.py` | CLI、phase gate、原训练损失及 CF 损失、checkpoint 策略 |
 | `util/runner_utils.py` | 无标签推理与输出选择诊断 |
 | `tests/test_counterfactual.py` | 调度、搜索、梯度、数据形状和完整模型消融相关测试 |
+
 
