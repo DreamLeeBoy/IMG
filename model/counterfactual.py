@@ -3,7 +3,7 @@
 The factual tuple is index 0. The remaining 26 tuples jointly intervene on
 local, event and global audio weights. Search is detached and uses one shared
 set of modality endpoints. The oracle winner supervises learnable correction
-heads; the legacy exact-search path is also available.
+heads. Simple mode omits the gain evaluator; historical modes are retained.
 """
 from contextlib import contextmanager
 from itertools import product
@@ -160,7 +160,7 @@ def correction_mask(weights, p0):
     return (weights.detach() - p0.detach().reshape(-1, 1)).abs().amax(dim=1) > 1e-6
 
 
-def search_candidates(components, candidates, mask, decode, chunk_size):
+def search_candidates(components, candidates, mask, decode, chunk_size, collect_summaries=True):
     """Search all candidates without retaining 27 backpropagation graphs.
 
     decode(f1, f2, f3, mask) returns (fused, start, end, saliency).
@@ -183,12 +183,14 @@ def search_candidates(components, candidates, mask, decode, chunk_size):
             )
             expanded_mask = mask.unsqueeze(0).expand(k, *mask.shape).reshape(k * batch, -1)
             fused, start, end, saliency = decode(*mix_modalities(expanded, flat), expanded_mask)
-            valid = expanded_mask.unsqueeze(-1).to(fused.dtype)
-            pooled = (fused * valid).sum(1) / valid.sum(1).clamp_min(1)
-            for dest, val in ((starts, start), (ends, end),
-                              (scores, saliency), (summaries, pooled)):
+            for dest, val in ((starts, start), (ends, end), (scores, saliency)):
                 dest.append(val.reshape(k, batch, -1).transpose(0, 1))
-    return tuple(torch.cat(parts, dim=1) for parts in (starts, ends, scores, summaries))
+            if collect_summaries:
+                valid = expanded_mask.unsqueeze(-1).to(fused.dtype)
+                pooled = (fused * valid).sum(1) / valid.sum(1).clamp_min(1)
+                summaries.append(pooled.reshape(k, batch, -1).transpose(0, 1))
+    return (*[torch.cat(parts, dim=1) for parts in (starts, ends, scores)],
+            torch.cat(summaries, dim=1) if collect_summaries else None)
 
 
 class CounterfactualMixin:
@@ -199,15 +201,22 @@ class CounterfactualMixin:
         if getattr(configs, "enable_cf", False):
             # Models are constructed on CPU before .to(device). Preserve the
             # baseline RNG stream so enabled-but-inactive warm-up is identical.
+            mode = getattr(configs, "cf_mode", "simple")
             with torch.random.fork_rng(devices=[]):
-                self.cf_evaluator = CounterfactualEvaluator(configs.dim)
-                if getattr(configs, "cf_mode", "learned") == "learned":
+                if mode == "simple":
+                    # Keep the actual checkpoint radius without an evaluator.
+                    self.register_buffer("cf_active_delta", torch.tensor(0.0))
+                else:
+                    self.cf_evaluator = CounterfactualEvaluator(configs.dim)
+                if mode in ("simple", "learned"):
                     self.cf_corrector = CounterfactualCorrector(configs.dim)
 
     def set_cf_delta(self, delta):
         if not 0.0 <= delta <= 1.0:
             raise ValueError("cf delta must be in [0,1]")
-        if self.cf_evaluator is not None:
+        if hasattr(self, "cf_active_delta"):
+            self.cf_active_delta.fill_(delta)
+        elif self.cf_evaluator is not None:
             self.cf_evaluator.active_delta.fill_(delta)
 
     def _decode_av(self, f1, f2, f3, mask):
@@ -220,8 +229,9 @@ class CounterfactualMixin:
         if cf_labels is not None and not self.training:
             raise ValueError("counterfactual ground truth is training-only")
         modules = (self.local_audio_fusion, self.event_audio_fusion, self.global_audio_fusion)
-        delta = (float(self.cf_evaluator.active_delta.item())
-                 if self.cf_evaluator is not None else 0.0)
+        simple = hasattr(self, "cf_active_delta")
+        delta = (float(self.cf_active_delta.item()) if simple else
+                 float(self.cf_evaluator.active_delta.item()) if self.cf_evaluator is not None else 0.0)
 
         # Disabled / warm-up path is the original IMG forward, including dropout.
         if delta == 0.0:
@@ -256,13 +266,16 @@ class CounterfactualMixin:
                 "changed": correction_mask(selected, p0), "method": "learned",
             }
 
+        if cf_labels is None and simple:
+            raise ValueError("simple CF checkpoints have no evaluator for search inference")
         candidates = candidate_weights(p0, delta)
         with deterministic_modules(self.down_sample, self.predictor_av):
             starts, ends, scores, summaries = search_candidates(
                 components, candidates.detach(), mask, self._decode_av,
-                getattr(self.configs, "cf_chunk_size", 3))
+                getattr(self.configs, "cf_chunk_size", 3),
+                collect_summaries=not simple)
 
-        predicted = self.cf_evaluator(summaries, candidates)
+        predicted = None if simple else self.cf_evaluator(summaries, candidates)
         if cf_labels is None:
             # Optional legacy exact-search inference; no ground truth.
             index = select_candidate(
@@ -281,9 +294,13 @@ class CounterfactualMixin:
         with torch.no_grad():
             risks = candidate_risks(starts, ends, cf_labels)
             targets = risks[:, :1] - risks
-            index = select_candidate(
-                targets, candidates.detach(), getattr(self.configs, "cf_margin", 0.0),
-                getattr(self.configs, "cf_l1", 0.0))
+            if simple:
+                # Strict positive gain; no extra margin/penalty hyperparameters.
+                index = select_candidate(targets, candidates.detach())
+            else:
+                index = select_candidate(
+                    targets, candidates.detach(), getattr(self.configs, "cf_margin", 0.0),
+                    getattr(self.configs, "cf_l1", 0.0))
         oracle = gather_candidate(candidates, index)
         accepted = index.ne(0)
         # Original factual objectives retain their original training-mode dropout.
@@ -331,7 +348,8 @@ class CounterfactualMixin:
             "changed": correction_mask(selected, p0),
             "method": "learned" if learned else "search",
             "factual_av": (fs, fe, fa),
-            "evaluator_loss": F.smooth_l1_loss(predicted[:, 1:].float(), targets[:, 1:]),
+            "evaluator_loss": (fs.new_zeros(()) if simple else
+                               F.smooth_l1_loss(predicted[:, 1:].float(), targets[:, 1:])),
             "refine_loss": refine_loss,
             "parameter_loss": param_loss,
             "parameter_mae": param_mae,

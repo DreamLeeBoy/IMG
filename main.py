@@ -20,6 +20,7 @@ from IPython import embed
 from torch.utils.tensorboard import SummaryWriter
 from warm_up import ExpUp, counterfactual_delta
 from util.training_monitor import choose_training_monitor, evaluation_due
+from util.cf_config import configure_counterfactual, counterfactual_objective
 
 
 faulthandler.enable()
@@ -36,30 +37,34 @@ parser.add_argument('--test_path', type=str, default=None, help='the path of the
 parser.add_argument("--save_predictions",type=str,default=None,help='the path to save predictions')
 # Counterfactual search is opt-in: baseline configurations/checkpoints remain valid.
 parser.add_argument('--enable_cf', action='store_true', help='enable joint multi-granularity counterfactual search')
-parser.add_argument('--cf_mode', choices=('learned', 'search'), default='learned',
-                    help='learned: train three residual correction heads; search: legacy oracle/evaluator-only ablation')
+parser.add_argument('--cf_mode', choices=('simple', 'learned', 'search'), default='simple',
+                    help='simple: three hyperparameters, no evaluator; learned/search: historical checkpoints and experiments')
 parser.add_argument('--cf_inference', choices=('auto', 'learned', 'search'), default='auto',
-                    help='auto uses learned heads when available; search retains exact 27-candidate inference')
-parser.add_argument('--cf_param_lamb', type=float, default=1.0,
-                    help='weight of radius-normalized oracle p-target supervision')
+                    help='auto uses correction heads when available; search is legacy-only')
+parser.add_argument('--cf_lamb', type=float, default=None,
+                    help='simple mode unified CF loss weight (default 1.0)')
+parser.add_argument('--cf_param_lamb', type=float, default=None,
+                    help='legacy-only independent p supervision weight')
 
 parser.add_argument('--cf_checkpoint_selection', choices=('test', 'val', 'auto', 'latest'), default='test',
                     help='CF checkpoint selection: test-best (historical default), val-best, auto (val if available else latest), or latest')
 parser.add_argument('--cf_no_test_monitor', action='store_true',
                     help='never monitor test during CF training; overrides test-best with auto (val if available else latest)')
-parser.add_argument('--cf_start_epoch', type=int, default=10, help='zero-based epoch of first intervention (>= 10)')
+parser.add_argument('--cf_start_epoch', type=int, default=None, help='legacy start epoch; fixed to 10 in simple mode')
 parser.add_argument('--cf_beta', type=float, default=0.9, help='epoch-wise exponential search-radius schedule')
-parser.add_argument('--cf_delta_max', type=float, default=0.5, help='upper bound of relative perturbation radius')
-parser.add_argument('--cf_ramp_epochs', type=int, default=20, help='hold radius after this many active epochs; 0 keeps expanding')
+parser.add_argument('--cf_delta_max', type=float, default=None, help='relative radius upper bound (simple: 0.3, legacy: 0.5)')
+parser.add_argument('--cf_ramp_epochs', type=int, default=None, help='legacy plateau; simple mode grows asymptotically (0)')
 parser.add_argument('--cf_chunk_size', type=int, default=3, help='candidates decoded per search chunk')
-parser.add_argument('--cf_margin', type=float, default=0.0, help='minimum positive net gain required to intervene')
-parser.add_argument('--cf_l1', type=float, default=0.0, help='optional L1 intervention penalty')
-parser.add_argument('--cf_eval_lamb', type=float, default=1.0, help='weight of gain evaluator regression')
-parser.add_argument('--cf_refine_lamb', type=float, default=1.0, help='weight of extra CF localization CE (learned p in learned mode, oracle p in search mode)')
+parser.add_argument('--cf_margin', type=float, default=None, help='legacy margin; fixed to 0 in simple mode')
+parser.add_argument('--cf_l1', type=float, default=None, help='legacy L1 penalty; fixed to 0 in simple mode')
+parser.add_argument('--cf_eval_lamb', type=float, default=None, help='legacy evaluator weight; no evaluator in simple mode')
+parser.add_argument('--cf_refine_lamb', type=float, default=None, help='legacy independent extra localization CE weight')
 
 
 # data parameters
 parser.add_argument('--save_dir', type=str, default='datasets', help='path to save processed dataset')
+parser.add_argument('--dataset_cache_suffix', type=str, default=None,
+                    help='optional shared dataset cache key, independent of experiment suffix')
 parser.add_argument('--task', type=str, default='charadesAM', help='target task, [charades|activitynet|charadesAM]')
 # predict clips are cut by visual
 parser.add_argument('--max_pos_len', type=int, default=128, help='maximal position sequence length allowed for Visual, 128 for c3d, 128*3 for VGG')
@@ -104,27 +109,14 @@ parser.add_argument('--slot_layers', type=int, default=3, help='slotAtt layers')
 parser.add_argument('--max_n', type=int, default=2, help='saliency num')
 configs = parser.parse_args()
 def validate_cf_config(config):
-    if config.enable_cf:
-        try:
-            counterfactual_delta(0, config.cf_start_epoch, config.cf_beta, config.cf_delta_max, config.cf_ramp_epochs)
-        except ValueError as exc:
-            parser.error(str(exc))
-        if config.cf_chunk_size < 1:
-            parser.error('--cf_chunk_size must be positive')
-        for name in ('cf_margin', 'cf_l1', 'cf_eval_lamb', 'cf_refine_lamb', 'cf_param_lamb'):
-            value = getattr(config, name)
-            if not math.isfinite(value) or value < 0:
-                parser.error('--' + name + ' must be finite and non-negative')
-        if config.cf_eval_lamb == 0 and config.mode.lower() == 'train':
-            parser.error('--cf_eval_lamb must be positive to train the inference evaluator')
-        if config.cf_mode == 'search' and config.cf_inference == 'learned':
-            parser.error('--cf_inference learned requires --cf_mode learned')
-        if config.mode.lower() == 'train' and config.cf_mode == 'learned' and config.cf_param_lamb == 0 and config.cf_refine_lamb == 0:
-            parser.error('learned correction heads require a positive --cf_param_lamb or --cf_refine_lamb')
-        if config.mode.lower() == 'train' and config.epochs <= config.cf_start_epoch:
-            parser.error('counterfactual training requires epochs > cf_start_epoch')
+    try:
+        configure_counterfactual(config)
+    except ValueError as exc:
+        parser.error(str(exc))
 
-validate_cf_config(configs)
+# Test architecture comes from the checkpoint, not the current CLI defaults.
+if configs.mode.lower() == 'train':
+    validate_cf_config(configs)
 if configs.enable_cf and configs.suffix is None:
     configs.suffix = 'cf'  # avoid writing into an unsuffixed baseline directory
 if configs.w_cdl < 0.0:
@@ -202,15 +194,42 @@ else:
 
 
 
+# create model dir
+home_dir = os.path.join(configs.model_dir, '_'.join([configs.model_name, configs.task,configs.visual_features,
+                                                     'v_'+str(configs.max_pos_len), 'a_'+str(configs.max_pos_len_a)]))
+log_dir = "runs/" + home_dir
+if configs.suffix is not None:
+    home_dir = home_dir + '_' + configs.suffix
+model_dir = os.path.join(home_dir, "model")
+if configs.mode.lower() == 'test':
+    if not os.path.exists(model_dir):
+        raise ValueError('No pre-trained weights exist')
+    pre_configs = load_json(os.path.join(model_dir, "configs.json"))
+    # Pre-495dbdd checkpoints have evaluator only. 495dbdd learned checkpoints
+    # retain both evaluator and corrector; simple checkpoints are explicit.
+    pre_configs.setdefault('cf_mode', 'search')
+    parser.set_defaults(**pre_configs)
+    configs = parser.parse_args()
+    validate_cf_config(configs)
+
 set_th_config(configs.seed)
 
 exp_up=ExpUp(num_loops=configs.warm_epoch)
 p_up=ExpUp(num_loops=10)
 
+# The ablation grid uses one identical preprocessed dataset, while checkpoint
+# and TensorBoard suffixes stay distinct. Do not mutate the experiment config.
+dataset_configs = argparse.Namespace(**vars(configs))
+if configs.dataset_cache_suffix is not None:
+    dataset_configs.suffix = configs.dataset_cache_suffix
 if configs.visual_features=="iv2":
-    dataset = gen_or_load_dataset_iv2(configs,new_json,old_json)
+    dataset = gen_or_load_dataset_iv2(dataset_configs,new_json,old_json)
 else:
-    dataset = gen_or_load_dataset(configs,new_json,old_json)
+    dataset = gen_or_load_dataset(dataset_configs,new_json,old_json)
+if configs.enable_cf and configs.cf_mode == 'simple':
+    # Cache creation may consume RNG; reset before loaders/model so the
+    # first grid run and subsequent cache hits start with the same seed.
+    set_th_config(configs.seed)
 configs.char_size = dataset['n_chars']
 configs.word_size = dataset['n_words']
 if configs.visual_features == "i3d":
@@ -227,16 +246,8 @@ num_test_batches = len(test_loader)
 cuda_str = 'cuda' if configs.gpu_idx is None else 'cuda:{}'.format(configs.gpu_idx)
 device = torch.device(cuda_str if torch.cuda.is_available() else 'cpu')
 
-# create model dir
-home_dir = os.path.join(configs.model_dir, '_'.join([configs.model_name, configs.task,configs.visual_features,
-                                                     'v_'+str(configs.max_pos_len), 'a_'+str(configs.max_pos_len_a)]))
-log_dir = "runs/" + home_dir
-if configs.suffix is not None:
-    home_dir = home_dir + '_' + configs.suffix
 # Separate CF experiment logs as well as checkpoints.
 tb_writer = SummaryWriter(log_dir=("runs/" + home_dir if configs.enable_cf else log_dir))
-model_dir = os.path.join(home_dir, "model")
-
 
 # train and test
 if configs.mode.lower() == 'train':
@@ -257,6 +268,9 @@ if configs.mode.lower() == 'train':
         count = sum(p.numel() for p in model.cf_corrector.parameters() if p.requires_grad) if model.cf_corrector is not None else 0
         print('CF mode: %s | inference: %s | trainable correction-head parameters: %d' % (
             configs.cf_mode, configs.cf_inference, count), flush=True)
+        if configs.cf_mode == 'simple':
+            print('CF simple: delta_max=%g | beta=%g | lambda_cf=%g | no evaluator' % (
+                configs.cf_delta_max, configs.cf_beta, configs.cf_lamb), flush=True)
     # start training
     best_r1i7 = -1.0
     # Restore historical test-best selection by default. Other policies are
@@ -278,12 +292,17 @@ if configs.mode.lower() == 'train':
                     'kl_loss', 'cdl_loss', 'saliency_loss', 'cf_evaluator_loss',
                     'cf_refine_loss', 'cf_oracle_gain', 'cf_change_rate',
                     'cf_parameter_loss', 'cf_parameter_mae', 'cf_applied_change_rate',
-                    'cf_corrector_grad_norm', 'p_warm', 'cf_delta', 'cf_active']
+                    'cf_corrector_grad_norm', 'cf_loss', 'cf_weighted_loss', 'p_warm', 'cf_delta', 'cf_active']
     loss_writer = csv.DictWriter(loss_file, fieldnames=loss_columns)
     loss_writer.writeheader()
     loss_file.flush()
     print('Training losses: ' + loss_path, flush=True)
     print('TensorBoard: ' + tb_writer.log_dir, flush=True)
+    eval_csv = open(os.path.join(model_dir, 'eval_metrics.csv'), 'w', encoding='utf-8', newline='')
+    eval_writer = csv.DictWriter(eval_csv, fieldnames=['epoch', 'step', 'split', 'r1i3', 'r1i5', 'r1i7', 'miou',
+                                                        'cf_active', 'cf_delta', 'checkpoint_saved', 'selection_policy'])
+    eval_writer.writeheader()
+    eval_csv.flush()
     score_writer = open(os.path.join(model_dir, "eval_results.txt"), mode="w", encoding="utf-8")
     score_writera = open(os.path.join(model_dir, "eval_resultsa.txt"), mode="w", encoding="utf-8")
     score_writerv = open(os.path.join(model_dir, "eval_resultsv.txt"), mode="w", encoding="utf-8")
@@ -312,6 +331,7 @@ if configs.mode.lower() == 'train':
         model.set_cf_delta(cf_delta)
         sum_cf_eval = sum_cf_refine = sum_cf_gain = sum_cf_changed = 0.0
         sum_cf_param = sum_cf_mae = sum_cf_applied = sum_cf_grad_norm = 0.0
+        sum_cf_loss = sum_cf_weighted_loss = 0.0
         if configs.enable_cf:
             tb_writer.add_scalar('cf/delta', cf_delta, epoch)
         for data in tqdm(train_loader, total=num_train_batches, desc='Epoch %3d / %3d' % (epoch + 1, configs.epochs)):
@@ -408,9 +428,11 @@ if configs.mode.lower() == 'train':
             total_loss += configs.kl_lamb * warm *(torch.sum(boola*kl_loss1)/(valid+1e-6)+kl_loss2.mean()) # kl loss
             total_loss += configs.ia_lamb * ga_loss             # Importantn-Aware Module loss 
             if cf_info is not None:
-                total_loss += (configs.cf_eval_lamb * cf_info['evaluator_loss']
-                               + configs.cf_refine_lamb * cf_info['refine_loss']
-                               + configs.cf_param_lamb * cf_info['parameter_loss'])
+                cf_loss = cf_info['parameter_loss'] + cf_info['refine_loss']
+                weighted_cf = counterfactual_objective(configs, cf_info)
+                total_loss += weighted_cf
+                sum_cf_loss += cf_loss.detach().item()
+                sum_cf_weighted_loss += weighted_cf.detach().item()
                 sum_cf_eval += cf_info['evaluator_loss'].detach().item()
                 sum_cf_refine += cf_info['refine_loss'].detach().item()
                 sum_cf_param += cf_info['parameter_loss'].detach().item()
@@ -448,13 +470,14 @@ if configs.mode.lower() == 'train':
                     cf_oracle_gain=sum_cf_gain/n, cf_change_rate=sum_cf_changed/n,
                     cf_parameter_loss=sum_cf_param/n, cf_parameter_mae=sum_cf_mae/n,
                     cf_applied_change_rate=sum_cf_applied/n, cf_corrector_grad_norm=sum_cf_grad_norm/n,
+                    cf_loss=sum_cf_loss/n, cf_weighted_loss=sum_cf_weighted_loss/n,
                     p_warm=p_warm, cf_delta=cf_delta, cf_active=int(cf_active))
                 loss_writer.writerow(losses)
                 loss_file.flush()
                 fields = ('total_loss', 'av_loss', 'v_loss', 'a_loss', 'ia_loss',
                           'kl_loss', 'cdl_loss', 'saliency_loss')
                 if configs.enable_cf:
-                    fields += ('cf_evaluator_loss', 'cf_refine_loss', 'cf_parameter_loss',
+                    fields += ('cf_loss', 'cf_weighted_loss', 'cf_evaluator_loss', 'cf_refine_loss', 'cf_parameter_loss',
                                'cf_parameter_mae', 'cf_corrector_grad_norm', 'cf_oracle_gain',
                                'cf_change_rate', 'cf_applied_change_rate', 'p_warm', 'cf_delta')
                 print('\n[Train] Epoch %3d/%3d | Step %d | ' % (epoch + 1, configs.epochs, global_step)
@@ -466,7 +489,9 @@ if configs.mode.lower() == 'train':
                                  ('ga loss', 'ia_loss'), ('saliency loss', 'saliency_loss')):
                     tb_writer.add_scalar(tag, losses[key], epoch)
                 if configs.enable_cf:
-                    for tag, key in (('cf/evaluator_loss', 'cf_evaluator_loss'),
+                    for tag, key in (('cf/loss', 'cf_loss'),
+                                     ('cf/weighted_loss', 'cf_weighted_loss'),
+                                     ('cf/evaluator_loss', 'cf_evaluator_loss'),
                                      ('cf/refine_loss', 'cf_refine_loss'),
                                      ('cf/oracle_gain', 'cf_oracle_gain'),
                                      ('cf/change_rate', 'cf_change_rate'),
@@ -504,32 +529,30 @@ if configs.mode.lower() == 'train':
                                    ('R1@0.7', r1i7), ('mIoU', mi)):
                     tb_writer.add_scalar(monitor.split + '/' + tag, value, global_step)
                 tb_writer.flush()
-                if monitor.save_best(configs.enable_cf, cf_active, r1i7, best_r1i7):
+                best_saved = monitor.save_best(configs.enable_cf, cf_active, r1i7, best_r1i7)
+                if best_saved:
                     best_r1i7 = r1i7
                     checkpoint_path = os.path.join(model_dir, '{}_{}.t7'.format(configs.model_name, global_step))
                     torch.save(model.state_dict(), checkpoint_path)
                     filter_checkpoints(model_dir, suffix='t7', max_to_keep=3)
                     print('[Best checkpoint] %s R1@0.7: %.2f | Epoch: %d | %s' % (
                         monitor.split, best_r1i7, epoch + 1, checkpoint_path), flush=True)
+                eval_writer.writerow(dict(
+                    epoch=epoch+1, step=global_step, split=monitor.split,
+                    r1i3=r1i3, r1i5=r1i5, r1i7=r1i7, miou=mi,
+                    cf_active=int(cf_active), cf_delta=cf_delta,
+                    checkpoint_saved=int(best_saved or monitor.save_latest(cf_active, epoch_finished)),
+                    selection_policy='best' if monitor.select_by_metric else 'latest'))
+                eval_csv.flush()
                 model.train()
 
+    eval_csv.close()
     score_writer.close()
     score_writera.close()
     score_writerv.close()
     loss_file.close()
     tb_writer.close()
 elif configs.mode.lower() == 'test':
-    # if configs.test_path != None:
-    #     model_dir = configs.test_path
-    if not os.path.exists(model_dir):
-        raise ValueError('No pre-trained weights exist')
-    pre_configs = load_json(os.path.join(model_dir, "configs.json"))
-    # Older CF checkpoints have only cf_evaluator keys, not learned heads.
-    # Preserve strict state-dict loading instead of adding untrained heads.
-    pre_configs.setdefault('cf_mode', 'search')
-    parser.set_defaults(**pre_configs)
-    configs = parser.parse_args()
-    validate_cf_config(configs)
     model_cls = IMGNet if text_features is None else IMGNet4VLM
     model = model_cls(configs=configs, word_vectors=dataset['word_vector']).to(device)
     filename=get_last_checkpoint(model_dir)

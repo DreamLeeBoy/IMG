@@ -92,20 +92,37 @@ Change the config `model_name` in `main.py` to the model_name of `your checkpoin
 
 ## Multi-granularity counterfactual fusion (Gaussian-v3)
 
-The optional `--enable_cf` path preserves the original PPModule warm-up,
-constructs 26 joint interventions plus the factual audio-weight triple.
-By default (`--cf_mode learned`), the best training intervention supervises
-three independent learnable residual correction heads; inference directly
-predicts the three audio weights without candidate search. The epoch-scheduled
-radius bounds the corrections. Use `--cf_mode search` for the historical
-evaluator-only ablation or `--cf_inference search` on a learned checkpoint to
-evaluate the exact candidate selector. Without `--enable_cf` the original IMG
-path remains unchanged.
+The opt-in `--enable_cf` path preserves the original PPModule warm-up and
+constructs 26 joint interventions plus the factual triple. The new default
+`--cf_mode simple` learns three independent bounded correction heads from
+the best joint training intervention, with only three scientific
+hyperparameters: `--cf_delta_max` (0.3), `--cf_beta` (0.9) and
+`--cf_lamb` (1.0). No gain evaluator, separate loss weights, margin,
+L1 penalty or radius plateau are trained/tuned in simple mode.
+Inference predicts the continuous triple without candidate search or labels.
+Explicit `--cf_mode learned` and `--cf_mode search` retain historical
+architectures and checkpoints; disabling CF retains the original model.
 
-Implementation details, equations, tensor shapes, commands, test coverage and
-limitations: [多粒度反事实融合实现文档](docs/counterfactual_implementation.md).
+12-run factorial sensitivity analysis (Charades + I3D, seed 515):
 
 ```bash
-python -m unittest discover -s tests -p 'test_counterfactual.py' -v
+python run_img_gaussian_cf_ablation.py --dry-run
+python -u run_img_gaussian_cf_ablation.py --gpu-idx 0 --run-tag cf12_seed0515
 ```
 
+The script runs the Cartesian product D={0.2,0.3,0.5},
+beta={0,0.9}, lambda_cf={0.5,1.0}, with unique checkpoints and a shared
+dataset cache. Results and commands are recorded in
+`logs/gaussian_cf_ablation/<run-tag>/`. It follows the historical test-best
+protocol by default (not an independent held-out estimate); use a separate
+validation split for rigorous hyperparameter selection.
+
+Current implementation, equations, experiment grid, outputs and limitations:
+[三超参数反事实融合与12组消融](docs/counterfactual_simple_ablation.md).
+Historical implementation:
+[旧版多粒度反事实融合实现文档](docs/counterfactual_implementation.md).
+
+```bash
+python -m unittest discover -s tests -p 'test_cf_ablation.py' -v
+python -m unittest discover -s tests -p 'test_counterfactual.py' -v
+```

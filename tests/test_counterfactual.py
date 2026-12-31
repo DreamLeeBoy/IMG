@@ -5,6 +5,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 from warm_up import counterfactual_delta, ExpUp
+from util.cf_config import counterfactual_objective
 
 try:
     import torch
@@ -102,6 +103,10 @@ class CounterfactualTests(unittest.TestCase):
             actual = search_candidates(components, candidates, mask, decode, chunk)
             for observed, expected in zip(actual, ref):
                 torch.testing.assert_close(observed, expected)
+        simple = search_candidates(components, candidates, mask, decode, 3, collect_summaries=False)
+        self.assertIsNone(simple[-1])
+        for observed, expected in zip(simple[:3], ref[:3]):
+            torch.testing.assert_close(observed, expected)
         starts, ends, _, summary = ref
         self.assertEqual(tuple(summary.shape), (2, 27, 3))
         labels = (torch.tensor([0, 1]), torch.tensor([3, 1]))
@@ -271,49 +276,68 @@ class CounterfactualTests(unittest.TestCase):
 
         # Learned mode: the oracle is supervision rather than the actual
         # training triple. Verify an optimizer step changes all three heads.
-        model = Net("learned")
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.2)
-        model.train()
-        model.set_cf_delta(0.5)
-        # Use one sample with consistently helpful audio to avoid two
-        # conflicting labels cancelling the gradient of the identical features.
-        anchor = torch.full((1, 1, 1), 0.5, requires_grad=True)
-        args = (v[:1], a[:1], anchor, mask[:1])
-        label = (labels[0][:1], labels[1][:1])
-        out, learned = model._forward_av(*args, label)
-        self.assertIsNone(learned['index'])
-        torch.testing.assert_close(learned['oracle_p'], torch.tensor([[0.75]*3]))
-        torch.testing.assert_close(learned['selected_p'], torch.tensor([[0.5]*3]))
-        self.assertGreater(learned['parameter_loss'].item(), 0.)
-        self.assertTrue(learned['refine_loss'].requires_grad)
-        head_biases = [h[-1].bias for h in model.cf_corrector.heads]
-        # Separately verify the extra localization CE reaches all correction
-        # heads, not only the imitation objective.
-        grads = torch.autograd.grad(learned['refine_loss'], head_biases, retain_graph=True)
-        self.assertTrue(all(g.abs().item() > 0 for g in grads))
-        before = [p.detach().clone() for p in head_biases]
-        optimizer.zero_grad()
-        (learned['parameter_loss'] + learned['refine_loss'] + learned['evaluator_loss']).backward()
-        self.assertTrue(all(p.grad is not None and p.grad.abs().item() > 0 for p in head_biases))
-        self.assertIsNone(anchor.grad)
-        optimizer.step()
-        self.assertTrue(all(not torch.equal(x, y) for x, y in zip(before, head_biases)))
-        model.eval()
-        with patch('model.counterfactual.search_candidates', side_effect=AssertionError('learned inference must not search')):
+        for mode in ("learned", "simple"):
+            model = Net(mode)
+            if mode == "simple":
+                self.assertIsNone(model.cf_evaluator)
+                self.assertFalse(any(k.startswith("cf_evaluator.") for k in model.state_dict()))
+                self.assertIn("cf_active_delta", model.state_dict())
+                model.configs.cf_lamb = 0.5
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.2)
+            model.train()
+            model.set_cf_delta(0.5)
+            # Use one sample with consistently helpful audio to avoid two
+            # conflicting labels cancelling the gradient of the identical features.
+            anchor = torch.full((1, 1, 1), 0.5, requires_grad=True)
+            args = (v[:1], a[:1], anchor, mask[:1])
+            label = (labels[0][:1], labels[1][:1])
+            out, learned = model._forward_av(*args, label)
+            self.assertIsNone(learned['index'])
+            torch.testing.assert_close(learned['oracle_p'], torch.tensor([[0.75]*3]))
+            torch.testing.assert_close(learned['selected_p'], torch.tensor([[0.5]*3]))
+            self.assertGreater(learned['parameter_loss'].item(), 0.)
+            self.assertTrue(learned['refine_loss'].requires_grad)
+            head_biases = [h[-1].bias for h in model.cf_corrector.heads]
+            # Separately verify the extra localization CE reaches all correction
+            # heads, not only the imitation objective.
+            grads = torch.autograd.grad(learned['refine_loss'], head_biases, retain_graph=True)
+            self.assertTrue(all(g.abs().item() > 0 for g in grads))
+            before = [p.detach().clone() for p in head_biases]
+            optimizer.zero_grad()
+            if mode == "simple":
+                self.assertEqual(learned['evaluator_loss'].item(), 0.)
+                counterfactual_objective(model.configs, learned).backward()
+            else:
+                (learned['parameter_loss'] + learned['refine_loss'] + learned['evaluator_loss']).backward()
+            self.assertTrue(all(p.grad is not None and p.grad.abs().item() > 0 for p in head_biases))
+            self.assertIsNone(anchor.grad)
+            optimizer.step()
+            self.assertTrue(all(not torch.equal(x, y) for x, y in zip(before, head_biases)))
+            if mode == "simple":
+                restored = Net("simple")
+                restored.load_state_dict(model.state_dict(), strict=True)
+                self.assertAlmostEqual(restored.cf_active_delta.item(), 0.5)
+            model.eval()
+            with patch('model.counterfactual.search_candidates', side_effect=AssertionError('learned inference must not search')):
+                with torch.no_grad():
+                    _, inferred = model._forward_av(*args)
+            self.assertEqual(inferred['method'], 'learned')
+            self.assertIsNone(inferred['index'])
+            self.assertNotIn('oracle_p', inferred)
+            self.assertTrue(bool((inferred['selected_p'] > 0.5).all()))
+            if mode == "simple":
+                model.configs.cf_inference = "search"
+                with self.assertRaisesRegex(ValueError, "no evaluator"):
+                    model._forward_av(*args)
+                continue
+            # A learned checkpoint can still request legacy exact-candidate inference.
+            model.configs.cf_inference = 'search'
             with torch.no_grad():
-                _, inferred = model._forward_av(*args)
-        self.assertEqual(inferred['method'], 'learned')
-        self.assertIsNone(inferred['index'])
-        self.assertNotIn('oracle_p', inferred)
-        self.assertTrue(bool((inferred['selected_p'] > 0.5).all()))
-        # A learned checkpoint can still request legacy exact-candidate inference.
-        model.configs.cf_inference = 'search'
-        with torch.no_grad():
-            _, exact = model._forward_av(*args)
-        self.assertEqual(exact['method'], 'search')
-        self.assertIsNotNone(exact['index'])
-        torch.testing.assert_close(exact['selected_p'],
-            gather_candidate(candidate_weights(anchor, 0.5), exact['index']))
+                _, exact = model._forward_av(*args)
+            self.assertEqual(exact['method'], 'search')
+            self.assertIsNotNone(exact['index'])
+            torch.testing.assert_close(exact['selected_p'],
+                gather_candidate(candidate_weights(anchor, 0.5), exact['index']))
 
     def test_full_model_interfaces(self):
         # Includes both query-feature paths, nontrivial padding and backward.
@@ -327,7 +351,7 @@ class CounterfactualTests(unittest.TestCase):
             word_size=12, char_size=12, word_dim=6, char_dim=4, dim=8, drop_rate=0.1,
             video_feature_dim=6, audio_feature_dim=5, text_feature_dim=7,
             num_heads=2, max_pos_len=8, event_num=2, slot_layers=1, layers=1,
-            enable_cf=True, cf_mode="learned", cf_chunk_size=9, cf_margin=0.0, cf_l1=0.0)
+            enable_cf=True, cf_mode="simple", cf_chunk_size=9, cf_margin=0.0, cf_l1=0.0)
         v, a = torch.randn(2, 4, 6), torch.randn(2, 4, 5)
         mask = torch.tensor([[1., 1., 1., 1.], [1., 1., 1., 0.]])
         qmask = torch.ones(2, 3)
@@ -343,7 +367,9 @@ class CounterfactualTests(unittest.TestCase):
             torch.manual_seed(23)
             model = cls(cfg, None)
             self.assertEqual(set(baseline.state_dict()),
-                             {k for k in model.state_dict() if not k.startswith(("cf_evaluator.", "cf_corrector."))})
+                             {k for k in model.state_dict() if k != "cf_active_delta" and not k.startswith("cf_corrector.")})
+            self.assertIsNone(model.cf_evaluator)
+            self.assertIn("cf_active_delta", model.state_dict())
             baseline.train()
             model.train()
             with torch.no_grad():
