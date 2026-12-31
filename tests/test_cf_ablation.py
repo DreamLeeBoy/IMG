@@ -9,6 +9,9 @@ from unittest.mock import patch
 import contextlib
 import io
 import shlex
+import os
+import signal
+import sys
 
 from util.cf_config import configure_counterfactual, counterfactual_objective
 from warm_up import counterfactual_delta
@@ -108,8 +111,8 @@ class GridTests(unittest.TestCase):
                 (directory/'eval_metrics.csv').write_text(
                     'epoch,step,split,r1i3,r1i5,r1i7,miou,cf_active,cf_delta,checkpoint_saved,selection_policy\n'
                     '11,110,test,1,2,3,4,1,0.3,1,best\n')
-                return SimpleNamespace(returncode=0)
-            with patch.object(grid.shlex, 'join', None, create=True), patch.object(grid, 'ROOT', root), patch.object(grid.subprocess, 'run', side_effect=fake_run) as runner, \
+                return 0
+            with patch.object(grid.shlex, 'join', None, create=True), patch.object(grid, 'ROOT', root), patch.object(grid, 'stream_training', side_effect=fake_run) as runner, \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(grid.main(['--run-tag','test']), 0)
             self.assertEqual(runner.call_count, 12)
@@ -120,6 +123,78 @@ class GridTests(unittest.TestCase):
             self.assertTrue(all(r['status'] == 'completed' for r in rows))
             self.assertEqual(len(list(output.glob('*.log'))), 12)
             self.assertEqual(len((output/'commands.txt').read_text().splitlines()), 12)
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux/POSIX pipe and signal handling')
+    def test_real_child_streams_before_exit_and_preserves_carriage_returns(self):
+        # The child cannot finish until the parent has actually displayed its
+        # first output; collecting everything after completion fails this test.
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            root = Path(tmp)
+            marker = root / 'seen'
+            child_code = (
+                "import os, pathlib, sys, time\n"
+                "os.write(1, b'progress first\\r')\n"
+                "marker = pathlib.Path(sys.argv[1])\n"
+                "deadline = time.monotonic() + 5\n"
+                "while not marker.exists() and time.monotonic() < deadline: time.sleep(.01)\n"
+                "if not marker.exists(): sys.exit(91)\n"
+                "os.write(2, 'error stream 中文\\n'.encode('utf-8'))\n"
+                "sys.exit(7)\n"
+            )
+            class Capture(io.StringIO):
+                def write(self, value):
+                    result = super().write(value)
+                    if 'progress first' in self.getvalue():
+                        marker.touch()
+                    return result
+            terminal, log = Capture(), io.StringIO()
+            with contextlib.redirect_stdout(terminal):
+                code = grid.stream_training([sys.executable, '-u', '-c', child_code, str(marker)],
+                                            cwd=root, env=os.environ, dest=log, heartbeat_seconds=.2)
+            self.assertEqual(code, 7)
+            self.assertTrue(marker.exists())
+            self.assertIn('progress first\r', terminal.getvalue())
+            self.assertIn('error stream 中文\n', terminal.getvalue())
+            self.assertEqual(log.getvalue(), terminal.getvalue())
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux/POSIX pipe and signal handling')
+    def test_silent_child_heartbeat_and_signal_exit(self):
+        terminal, log = io.StringIO(), io.StringIO()
+        code = ("import os, signal, time; time.sleep(.35); "
+                "os.kill(os.getpid(), signal.SIGKILL)")
+        with contextlib.redirect_stdout(terminal):
+            status = grid.stream_training([sys.executable, '-u', '-c', code],
+                                          cwd=Path.cwd(), env=os.environ, dest=log,
+                                          heartbeat_seconds=.05)
+        self.assertEqual(status, -signal.SIGKILL)
+        self.assertIn('still running', log.getvalue())
+        self.assertIn('SIGKILL', grid.describe_exit(status))
+        self.assertIn('possible RAM OOM', grid.describe_exit(status))
+        self.assertEqual(log.getvalue(), terminal.getvalue())
+
+    def test_failure_stops_grid_and_records_reason(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            root = Path(tmp)
+            with patch.object(grid, 'ROOT', root), patch.object(grid, 'stream_training', return_value=-9) as runner, \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(grid.main(['--run-tag','failure']), 1)
+                self.assertIn('SIGKILL', errors.getvalue())
+            self.assertEqual(runner.call_count, 1)
+            with (root/'logs'/'gaussian_cf_ablation'/'failure'/'summary.csv').open(newline='') as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['status'], 'failed')
+            self.assertEqual(rows[0]['exit_code'], '-9')
+            self.assertIn('SIGKILL', rows[0]['failure_reason'])
+
+    def test_interrupt_records_status(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            root = Path(tmp)
+            with patch.object(grid, 'ROOT', root), patch.object(grid, 'stream_training', side_effect=KeyboardInterrupt), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(grid.main(['--run-tag','interrupt']), 130)
+            with (root/'logs'/'gaussian_cf_ablation'/'interrupt'/'summary.csv').open(newline='') as f:
+                self.assertEqual(list(csv.DictReader(f))[0]['status'], 'interrupted')
 
     def test_summary_uses_saved_checkpoint_not_highest_unselected_score(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:

@@ -5,15 +5,19 @@ Run with the IMG environment's Python. --dry-run needs no training dependencies.
 All 12 jobs use the same data cache, seed and base IMG configuration.
 """
 import argparse
+import codecs
 import csv
 from datetime import datetime
 from itertools import product
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import shlex
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parent
 DELTAS = ('0.2', '0.3', '0.5')
@@ -21,7 +25,7 @@ BETAS = ('0.0', '0.9')
 LAMBDAS = ('0.5', '1.0')
 SUMMARY_FIELDS = (
     'index', 'cf_delta_max', 'cf_beta', 'cf_lamb', 'seed', 'suffix',
-    'status', 'exit_code', 'log_path', 'checkpoint_dir', 'selection_policy',
+    'status', 'exit_code', 'failure_reason', 'log_path', 'checkpoint_dir', 'selection_policy',
     'split', 'epoch', 'step', 'cf_delta', 'r1i3', 'r1i5', 'r1i7', 'miou',
 )
 
@@ -94,6 +98,86 @@ def selected_metrics(checkpoint_dir):
             ('selection_policy', 'split', 'epoch', 'step', 'cf_delta', 'r1i3', 'r1i5', 'r1i7', 'miou')}
 
 
+def describe_exit(returncode):
+    """Distinguish a Python error from signal termination (no guessed cause)."""
+    if returncode >= 0:
+        return 'training exited with code %d' % returncode
+    try:
+        name = signal.Signals(-returncode).name
+    except ValueError:
+        name = 'signal %d' % (-returncode)
+    message = 'training terminated by %s (return code %d)' % (name, returncode)
+    if returncode == -signal.SIGKILL:
+        message += '; check system/kernel logs for possible RAM OOM or an external kill'
+    return message
+
+
+def _stop_training(proc):
+    """Stop our own process group on Ctrl+C or a parent-side exception."""
+    if proc.poll() is not None:
+        return
+    for sig, timeout in ((signal.SIGINT, 5), (signal.SIGTERM, 5), (signal.SIGKILL, None)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=timeout)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def stream_training(cmd, *, cwd, env, dest, heartbeat_seconds=30):
+    """Run foreground training on Linux, teeing raw output without line buffering.
+
+    Reading available bytes also preserves tqdm carriage-return updates. A silent
+    but live subprocess gets a heartbeat, not an arbitrary training timeout.
+    """
+    def emit(message):
+        if message:
+            dest.write(message)
+            dest.flush()
+            sys.stdout.write(message)
+            sys.stdout.flush()
+
+    child_env = dict(env, PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
+    with subprocess.Popen(cmd, cwd=cwd, env=child_env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          bufsize=0, start_new_session=True) as proc:
+        started = time.monotonic()
+        decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        try:
+            emit('  Training PID %d | stdout + stderr streamed to terminal and log\n' % proc.pid)
+            def heartbeat():
+                emit('\n[runner] PID %d still running | %ds elapsed | waiting for child output\n' %
+                     (proc.pid, int(time.monotonic() - started)))
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    ready = selector.select(timeout=heartbeat_seconds)
+                    if not ready:
+                        # A worker may inherit the pipe after the leader exits.
+                        if proc.poll() is not None:
+                            break
+                        heartbeat()
+                        continue
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    emit(decoder.decode(chunk))
+            emit(decoder.decode(b'', final=True))
+            # If the child closes output early, keep monitoring its actual exit.
+            while True:
+                try:
+                    return proc.wait(timeout=heartbeat_seconds)
+                except subprocess.TimeoutExpired:
+                    heartbeat()
+        except BaseException:
+            _stop_training(proc)
+            raise
+
+
 def main(argv=None):
     args = parse_args(argv)
     jobs = list(plan_runs(args))
@@ -109,7 +193,15 @@ def main(argv=None):
 
     output = ROOT / args.log_root / args.run_tag
     # Do not overwrite a previous run or silently reuse its checkpoints.
-    output.mkdir(parents=True, exist_ok=False)
+    try:
+        output.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        print('FAILED: run directory already exists: %s; choose a new --run-tag' % output,
+              file=sys.stderr, flush=True)
+        return 2
+    except OSError as exc:
+        print('FAILED: cannot create run directory: %s' % exc, file=sys.stderr, flush=True)
+        return 2
     env = os.environ.copy()
     env['PYTHONHASHSEED'] = str(args.seed)
     with (output / 'summary.csv').open('w', newline='', encoding='utf-8') as stream, \
@@ -128,19 +220,27 @@ def main(argv=None):
             try:
                 if any(checkpoint_dir.glob('*.t7')):
                     raise ValueError('checkpoint already exists; choose a new --run-tag')
-                with log.open('x', encoding='utf-8') as dest:
+                with log.open('x', encoding='utf-8', newline='') as dest:
                     dest.write(shell_join(cmd) + '\n')
                     dest.flush()
-                    completed = subprocess.run(cmd, cwd=ROOT, env=env,
-                                               stdout=dest, stderr=subprocess.STDOUT, check=False)
-                row['exit_code'] = completed.returncode
-                if completed.returncode:
-                    raise RuntimeError('training exited with code %d' % completed.returncode)
+                    returncode = stream_training(cmd, cwd=ROOT, env=env, dest=dest)
+                    dest.write('\n[runner] %s\n' % describe_exit(returncode))
+                    dest.flush()
+                row['exit_code'] = returncode
+                if returncode:
+                    raise RuntimeError(describe_exit(returncode))
                 row.update(selected_metrics(checkpoint_dir))
                 row['status'] = 'completed'
                 print('  selected epoch=%s, %s R1@0.7=%s, mIoU=%s' %
                       (row['epoch'], row['split'], row['r1i7'], row['miou']), flush=True)
+            except KeyboardInterrupt:
+                row.update(status='interrupted', exit_code=130, failure_reason='interrupted by user')
+                print('\nInterrupted by user; partial log: %s' % log, file=sys.stderr, flush=True)
+                writer.writerow(row)
+                stream.flush()
+                return 130
             except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                row['failure_reason'] = str(exc)
                 print('FAILED: %s; check %s' % (exc, log), file=sys.stderr, flush=True)
                 writer.writerow(row)
                 stream.flush()

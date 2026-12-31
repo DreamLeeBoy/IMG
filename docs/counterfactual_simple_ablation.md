@@ -121,6 +121,8 @@ python -u run_img_gaussian_cf_ablation.py --gpu-idx 0 --only 7 8 --run-tag retry
 - `--dataset_cache_suffix` 是存储复用参数，不是方法超参。该批次12组共享同一预处理缓存 key；各训练重新加载特征，首轮建缓存后和后续命中缓存均在 loader/model 初始化前重新设定 RNG。脚本子进程设置同一个 PYTHONHASHSEED。独立 GPU/CUDA 操作不保证跨硬件逐位确定性。
 - 每组 checkpoint 名由 D、β、λ、run-tag、seed 唯一确定，保留独立 TensorBoard、原始 eval_results.txt、训练 CSV。
 - `logs/gaussian_cf_ablation/<run-tag>/commands.txt`：计划命令清单；各组 `.log`：完整训练 stdout/stderr；`summary.csv`：已完成组的 checkpoint 对应 epoch、split、cf_delta、R1@0.3/0.5/0.7、mIoU、状态、exit code、日志与 checkpoint 路径。训练失败立即停止，记录失败行，不伪造指标；使用新 run-tag 和 --only 恢复所需组合。
+- 前台运行时，训练子进程的 stdout/stderr（包括 tqdm 的逐批进度）同步输出到终端和独立 .log 文件；长时间没有输出时每 30 秒打印 PID 和运行时长，不设置自动超时。Ctrl+C 终止本脚本启动的训练进程组，保留日志和 interrupted 状态。不应根据有心跳就认定 GPU 正在训练，实际进度以子进程日志为准。
+- 若训练异常，终端显示具体 traceback（如果子进程有输出）及退出码/信号，summary.csv 的 failure_reason 保留失败说明。SIGKILL 仅表明被强制终止，可能是系统 RAM OOM 或外部终止，需结合系统日志确认；CUDA out of memory 应检查显存，必要时用 --chunk-size 1 而不改变候选集合。脚本不会吞掉错误或自动继续错误实验。使用新 run-tag 与 --only 重跑所需组合，避免覆盖旧结果。
 - 新 `eval_metrics.csv` 逐次记录实际评估及是否保存 checkpoint；脚本读取最新一条实际保存的 active checkpoint 记录，并验证对应 .t7 存在，而非各指标分别取最大值。
 - 新训练日志 `cf_loss` = L_parameter+L_refine，`cf_weighted_loss` =实际加入总损失的辅助项；simple 的后者等于 λ·前者，`cf_evaluator_loss=0`（历史日志列兼容）。保留 cf_parameter_mae、cf_oracle_gain、cf_change_rate、cf_applied_change_rate、cf_corrector_grad_norm、cf_delta。warm-up 的这些 CF 损失/梯度为零是正常现象。
 - 单独测试某一 checkpoint（训练配置和共享 dataset cache key 会恢复；实际半径从 checkpoint buffer 加载）：
@@ -138,6 +140,6 @@ python -m unittest discover -s tests -p 'test_counterfactual.py' -v
 python run_img_gaussian_cf_ablation.py --dry-run
 ```
 
-提交前：Python 编译通过；6 个新纯 Python 测试和 4 个原调度测试通过；dry-run 验证恰好 12 个唯一组合，mock subprocess 测试验证 12 条结果、日志、命令落盘。当前工作环境未安装 PyTorch，9 个张量/模型测试跳过，无法运行真实参数更新、GPU 或 Charades 训练。张量测试已覆盖 simple 无评价器、strict checkpoint 半径、实际优化器 step、训练标签隔离、无搜索推理和两种完整模型接口。务必在 IMG 环境复验再执行全部 12 组。没有任何真实实验结果被提前生成。
+提交前：Python 编译通过；11 个脚本/配置纯 Python 测试（含真实轻量子进程实时输出、心跳、信号退出和失败汇总）通过；此前 4 个原调度测试通过；dry-run 验证恰好 12 个唯一组合，mock subprocess 测试验证 12 条结果、日志、命令落盘。当前工作环境未安装 PyTorch，9 个张量/模型测试跳过，无法运行真实参数更新、GPU 或 Charades 训练。张量测试已覆盖 simple 无评价器、strict checkpoint 半径、实际优化器 step、训练标签隔离、无搜索推理和两种完整模型接口。务必在 IMG 环境复验再执行全部 12 组。没有任何真实实验结果被提前生成。
 
 历史机制及详细端点/张量形状见 [旧版实现文档](counterfactual_implementation.md)。
