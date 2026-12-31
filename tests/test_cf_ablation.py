@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 import contextlib
 import io
+import shlex
 
 from util.cf_config import configure_counterfactual, counterfactual_objective
 from warm_up import counterfactual_delta
@@ -65,6 +66,15 @@ class SimpleConfigTests(unittest.TestCase):
 
 
 class GridTests(unittest.TestCase):
+    def test_shell_join_without_python38_api(self):
+        # The executable path and argument strings may contain spaces or quotes.
+        argv = ['/path with spaces/python', '-u', 'main.py', "a'b", '', '$HOME', '中文']
+        with patch.object(grid.shlex, 'join', None, create=True):
+            self.assertEqual(shlex.split(grid.shell_join(argv)), argv)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(grid.main(['--dry-run', '--run-tag', 'py37']), 0)
+            self.assertEqual(sum(line.startswith('[') for line in output.getvalue().splitlines()), 12)
+
     def test_exact_grid_and_shared_data(self):
         args = parse_args(['--dry-run', '--run-tag', 'unit', '--gpu-idx', '0'])
         jobs = list(plan_runs(args))
@@ -99,7 +109,7 @@ class GridTests(unittest.TestCase):
                     'epoch,step,split,r1i3,r1i5,r1i7,miou,cf_active,cf_delta,checkpoint_saved,selection_policy\n'
                     '11,110,test,1,2,3,4,1,0.3,1,best\n')
                 return SimpleNamespace(returncode=0)
-            with patch.object(grid, 'ROOT', root), patch.object(grid.subprocess, 'run', side_effect=fake_run) as runner, \
+            with patch.object(grid.shlex, 'join', None, create=True), patch.object(grid, 'ROOT', root), patch.object(grid.subprocess, 'run', side_effect=fake_run) as runner, \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(grid.main(['--run-tag','test']), 0)
             self.assertEqual(runner.call_count, 12)

@@ -26,6 +26,12 @@ SUMMARY_FIELDS = (
 )
 
 
+def shell_join(args):
+    """Render argv for logs/dry-run, including on Python 3.6/3.7."""
+    # shlex.join() was added in Python 3.8; shlex.quote predates it.
+    return ' '.join(shlex.quote(arg) for arg in args)
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--gpu-idx', '--gpu_idx', default=os.environ.get('GPU_IDX', '0'))
@@ -98,7 +104,7 @@ def main(argv=None):
         print('Historical test-best protocol; these test scores are not independent validation.', flush=True)
     if args.dry_run:
         for spec, cmd in jobs:
-            print('[%02d/12] %s' % (spec['index'], shlex.join(cmd)))
+            print('[%02d/12] %s' % (spec['index'], shell_join(cmd)))
         return 0
 
     output = ROOT / args.log_root / args.run_tag
@@ -112,7 +118,7 @@ def main(argv=None):
         writer.writeheader()
         stream.flush()
         for spec, cmd in jobs:
-            manifest.write('%02d %s\n' % (spec['index'], shlex.join(cmd)))
+            manifest.write('%02d %s\n' % (spec['index'], shell_join(cmd)))
         manifest.flush()
         for spec, cmd in jobs:
             log = output / ('%02d_%s.log' % (spec['index'], spec['suffix']))
@@ -123,7 +129,7 @@ def main(argv=None):
                 if any(checkpoint_dir.glob('*.t7')):
                     raise ValueError('checkpoint already exists; choose a new --run-tag')
                 with log.open('x', encoding='utf-8') as dest:
-                    dest.write(shlex.join(cmd) + '\n')
+                    dest.write(shell_join(cmd) + '\n')
                     dest.flush()
                     completed = subprocess.run(cmd, cwd=ROOT, env=env,
                                                stdout=dest, stderr=subprocess.STDOUT, check=False)
